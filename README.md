@@ -6,12 +6,12 @@
 A small, open source macOS menu bar app for **brightness, resolution, monitor volume, presets, and keyboard shortcuts**, with an **Advanced tab** for selected screen brightness linking, preset schedules, timed Keep Displays Awake sessions, contrast, input switching and refresh rates.
 
 <p align="center">
-  <img src="docs/media/panel.png" width="300" alt="Display Mini panel with brightness and resolution for two displays, external speaker volume, mute, and footer controls">
+  <img src="docs/media/panel.png" width="300" alt="Display Mini Liquid Glass panel with brightness and resolution for two displays, external speaker volume, mute, and footer controls">
 </p>
 
-*Native interface examples from version 0.3.0, rendered with sample data. Monitor support and available resolutions depend on your setup.*
+*Native macOS Liquid Glass interface examples from version 0.3.0, rendered with sample data. Monitor support and available resolutions depend on your setup.*
 
-[Install](#install) · [Quick tour](#quick-tour) · [User guide](docs/USER_GUIDE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+[Website](https://display-mini.vercel.app) · [Install](#install) · [Quick tour](#quick-tour) · [User guide](docs/USER_GUIDE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
 Written in Swift with SwiftUI and AppKit, inspired by the compact controls in BetterDisplay. Display Mini runs independently and is not affiliated with BetterDisplay or DisplayBuddy.
 
