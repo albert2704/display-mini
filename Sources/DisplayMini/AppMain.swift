@@ -22,7 +22,6 @@ import SwiftUI
             button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "Display Mini")
             button.image?.isTemplate = true
             button.target = self; button.action = #selector(togglePanel)
-            button.toolTip = "Display Mini"
         }
         popover.behavior = .transient
         popover.contentViewController = NSHostingController(rootView: PanelView(store: store))
