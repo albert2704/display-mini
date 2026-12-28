@@ -35,6 +35,7 @@ jobs:
         run: |
           export PATH="$HOME/.local/bin:$PATH"
           blood --version
+          blood pkg fetch
           blood test
           blood check
           blood lint
