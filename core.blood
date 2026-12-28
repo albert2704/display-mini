@@ -1,0 +1,1496 @@
+/// Pure Blood core for Display Mini.
+/// No hardware, no ambient state: every rule here can be unit, property and model checked.
+namespace display_mini.core
+
+pub const SOFTWARE_THRESHOLD: f64 = 0.2
+pub const MAX_PRESETS: u64 = 12u64
+pub const MAX_FAVORITES: u64 = 32u64
+pub const MAX_PERSONALIZED_DISPLAYS: u64 = 64u64
+pub const RESOLUTION_PREVIEW_SECONDS: u32 = 15u32
+pub const KEEP_AWAKE_DURATIONS: [u32; 3] = [15u32, 30u32, 60u32]
+
+// ---------------------------------------------------------------------------
+// Brightness, volume and control math
+// ---------------------------------------------------------------------------
+
+pub fn clamp01(value: f64) -> f64 {
+    if value != value { return 1.0 }
+    if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value }
+}
+
+@derive(Copy)
+pub struct BrightnessParts {
+    pub hardware: f64
+    pub software: f64
+}
+
+/// Combined brightness below 20% uses the software overlay so hardware persists above its floor.
+pub fn split_combined(value: f64) -> BrightnessParts {
+    let v = clamp01(value)
+    if v < SOFTWARE_THRESHOLD {
+        BrightnessParts { hardware: 0.0, software: clamp01(v / SOFTWARE_THRESHOLD) }
+    } else {
+        let hw = (v - SOFTWARE_THRESHOLD) / (1.0 - SOFTWARE_THRESHOLD)
+        BrightnessParts { hardware: clamp01(hw), software: 1.0 }
+    }
+}
+
+pub fn combined_value(hardware: f64, software: f64) -> f64 {
+    if software < 1.0 {
+        clamp01(software) * SOFTWARE_THRESHOLD
+    } else {
+        SOFTWARE_THRESHOLD + clamp01(hardware) * (1.0 - SOFTWARE_THRESHOLD)
+    }
+}
+
+pub fn raw_value(fraction: f64, maximum: u64) -> u64 {
+    let max = if maximum < 1u64 { 1u64 } else if maximum > 65535u64 { 65535u64 } else { maximum }
+    let scaled = clamp01(fraction) * max.to_f64()
+    // Round to nearest rather than truncating.
+    (scaled + 0.5).to_u64()
+}
+
+pub fn parse_ddc(output: str) -> Option<u64> {
+    let text = output.trim()
+    if text.is_empty() { return .None }
+    let value = std.num.parse_u64(text) catch { _ => return .None }
+    if value > 65535u64 { .None } else { .Some(value) }
+}
+
+pub fn remembered_volume(confirmed: Option<f64>, previous: Option<f64>) -> Option<f64> {
+    if confirmed is .Some(v) {
+        if v > 0.0 && v <= 1.0 && v == v { return .Some(v) }
+    }
+    if previous is .Some(v) {
+        if v > 0.0 && v <= 1.0 && v == v { return .Some(v) }
+    }
+    .None
+}
+
+pub fn toggled_volume(current: f64, remembered: Option<f64>) -> f64 {
+    if current > 0.0 {
+        0.0
+    } else {
+        remembered_volume(.None, remembered) ?? 0.25
+    }
+}
+
+pub fn may_disconnect(is_enabled: bool, active_count: u64, pending: bool) -> bool {
+    !pending && (!is_enabled || active_count > 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// DDC timing and probe models
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DDCTiming {
+    Standard
+    Slow
+}
+
+pub fn ddc_delay_ms(timing: DDCTiming) -> u64 {
+    match timing {
+        DDCTiming.Standard => 50u64,
+        DDCTiming.Slow => 150u64,
+    }
+}
+
+pub fn ddc_timing_title(timing: DDCTiming) -> str {
+    match timing {
+        DDCTiming.Standard => "Standard",
+        DDCTiming.Slow => "Slow",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DDCControlStatus {
+    Ok
+    Unsupported
+    InvalidReply
+    InvalidRange
+    WriteError
+    ReadError
+    NotAvailable
+}
+
+pub fn ddc_status_title(status: DDCControlStatus) -> str {
+    match status {
+        DDCControlStatus.Ok => "Responding",
+        DDCControlStatus.Unsupported => "Not supported by monitor",
+        DDCControlStatus.InvalidReply => "No valid reply",
+        DDCControlStatus.InvalidRange => "Invalid control range",
+        DDCControlStatus.WriteError => "Request could not be sent",
+        DDCControlStatus.ReadError => "Reply could not be read",
+        DDCControlStatus.NotAvailable => "No DDC route",
+    }
+}
+
+pub fn ddc_status_guidance(status: DDCControlStatus) -> str {
+    match status {
+        DDCControlStatus.Ok => "The monitor reported a valid current value and range.",
+        DDCControlStatus.Unsupported => "The monitor explicitly reported this control as unsupported.",
+        DDCControlStatus.InvalidReply => "Enable DDC/CI in the monitor menu, try Slow timing, then check the cable or dock.",
+        DDCControlStatus.InvalidRange => "The monitor did not report a safe range. Hardware control stays unavailable.",
+        DDCControlStatus.WriteError => "Try a direct connection and check DDC/CI. A dock or adapter may block communication.",
+        DDCControlStatus.ReadError => "Try a direct connection and check DDC/CI. A dock or adapter may block communication.",
+        DDCControlStatus.NotAvailable => "This connection has no unique external DDC service. Software dimming remains available.",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DDCTransportKind {
+    Standard
+    Mcdp
+    None
+    Ambiguous
+}
+
+pub fn ddc_transport_title(kind: DDCTransportKind) -> str {
+    match kind {
+        DDCTransportKind.Standard => "External DDC service (0x37)",
+        DDCTransportKind.Mcdp => "MCDP HDMI bridge (0xB7)",
+        DDCTransportKind.None => "No verified DDC route",
+        DDCTransportKind.Ambiguous => "DDC route is ambiguous",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DDCControlProbe {
+    pub status: DDCControlStatus
+    pub attempts: u64
+    pub current: Option<u64>
+    pub maximum: Option<u64>
+    pub error_code: Option<u64>
+}
+
+pub fn control_probe_fraction(probe: DDCControlProbe) -> Option<f64> {
+    if probe.status != DDCControlStatus.Ok { return .None }
+    let current = probe.current ?? return .None
+    let maximum = probe.maximum ?? return .None
+    if maximum == 0u64 || current > maximum { return .None }
+    .Some(current.to_f64() / maximum.to_f64())
+}
+
+pub fn control_probe_valid(probe: DDCControlProbe, continuous: bool) -> bool {
+    if probe.attempts > 3u64 { return false }
+    if (probe.status == DDCControlStatus.NotAvailable) != (probe.attempts == 0u64) { return false }
+    if probe.current is .Some(c) { if c > 65535u64 { return false } }
+    if probe.maximum is .Some(m) { if m > 65535u64 { return false } }
+    if probe.status == DDCControlStatus.Ok {
+        if continuous {
+            if control_probe_fraction(probe) is .None { return false }
+        } else if probe.current is .None { return false }
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DDCProbe {
+    pub schema: u64
+    pub uuid: str
+    pub transport: DDCTransportKind
+    pub service_count: u64
+    pub delay_ms: u64
+    pub brightness: DDCControlProbe
+    pub volume: DDCControlProbe
+}
+
+pub fn ddc_probe_valid(probe: DDCProbe, expected_uuid: str, timing: DDCTiming) -> bool {
+    if probe.schema != 1u64 || probe.uuid != expected_uuid { return false }
+    if probe.delay_ms != ddc_delay_ms(timing) { return false }
+    if !control_probe_valid(probe.brightness, true) || !control_probe_valid(probe.volume, true) { return false }
+    let routed = probe.transport == DDCTransportKind.Standard || probe.transport == DDCTransportKind.Mcdp
+    if routed {
+        probe.service_count == 1u64
+            && probe.brightness.status != DDCControlStatus.NotAvailable
+            && probe.volume.status != DDCControlStatus.NotAvailable
+    } else if probe.transport == DDCTransportKind.None {
+        probe.service_count == 0u64
+            && probe.brightness.status == DDCControlStatus.NotAvailable
+            && probe.volume.status == DDCControlStatus.NotAvailable
+    } else {
+        probe.brightness.status == DDCControlStatus.NotAvailable
+            && probe.volume.status == DDCControlStatus.NotAvailable
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AdvancedDDCProbe {
+    pub schema: u64
+    pub uuid: str
+    pub transport: DDCTransportKind
+    pub service_count: u64
+    pub delay_ms: u64
+    pub contrast: DDCControlProbe
+    pub input: DDCControlProbe
+}
+
+pub fn advanced_probe_valid(probe: AdvancedDDCProbe, expected_uuid: str, timing: DDCTiming) -> bool {
+    if probe.schema != 1u64 || probe.uuid != expected_uuid { return false }
+    if probe.delay_ms != ddc_delay_ms(timing) { return false }
+    if !control_probe_valid(probe.contrast, true) || !control_probe_valid(probe.input, false) { return false }
+    let routed = probe.transport == DDCTransportKind.Standard || probe.transport == DDCTransportKind.Mcdp
+    if routed {
+        probe.service_count == 1u64
+            && probe.contrast.status != DDCControlStatus.NotAvailable
+            && probe.input.status != DDCControlStatus.NotAvailable
+    } else if probe.transport == DDCTransportKind.None {
+        probe.service_count == 0u64
+            && probe.contrast.status == DDCControlStatus.NotAvailable
+            && probe.input.status == DDCControlStatus.NotAvailable
+    } else {
+        probe.contrast.status == DDCControlStatus.NotAvailable
+            && probe.input.status == DDCControlStatus.NotAvailable
+    }
+}
+
+pub fn monitor_input_title(value: u64) -> str {
+    match value {
+        1u64 => "VGA",
+        3u64 => "DVI 1",
+        4u64 => "DVI 2",
+        15u64 => "DisplayPort 1",
+        16u64 => "DisplayPort 2",
+        17u64 => "HDMI 1",
+        18u64 => "HDMI 2",
+        _ => "Monitor input 0x${value}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display identity and recovery safety
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DisplayIdentity {
+    pub display_id: u32
+    pub vendor: u32
+    pub model: u32
+    pub serial: u32
+}
+
+pub fn identity_matches_hardware(a: DisplayIdentity, b: DisplayIdentity) -> bool {
+    a.vendor != 0u32 && a.model != 0u32 && a.vendor == b.vendor && a.model == b.model && a.serial == b.serial
+}
+
+/// Resolve only an unambiguous hardware match. Two identical zero-serial monitors return None.
+pub fn resolve_identity(expected: DisplayIdentity, candidates: Vec<DisplayIdentity>) -> Option<u32> {
+    let found: Option<u32> = .None
+    for c in candidates {
+        if identity_matches_hardware(expected, c) {
+            if found is .Some(_) { return .None }
+            found = .Some(c.display_id)
+        }
+    }
+    found
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplayConnectionState {
+    pub uuid: u32
+    pub built_in: bool
+    pub online: bool
+    pub active: bool
+}
+
+/// Built-in recovery only runs for app-owned panels, with the lid confirmed open and awake.
+pub fn builtin_recovery_candidates(
+    displays: Vec<DisplayConnectionState>,
+    owned: Vec<u32>,
+    lid_closed: Option<bool>,
+    sleeping: bool,
+    connection_busy: bool,
+    physical_external_lost: bool,
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if owned.is_empty() || sleeping || connection_busy { return out }
+    if lid_closed != .Some(false) { return out }
+    let external_ok = displays.filter { d => !d.built_in && d.online && d.active }.len() > 0u64
+    let replacement_lost = physical_external_lost || !external_ok
+    if !replacement_lost { return out }
+    for d in displays {
+        if d.built_in && owned.contains(d.uuid) && !(d.online && d.active) {
+            out.push(d.uuid)
+        }
+    }
+    out
+}
+
+/// Automatic recovery after the last external display is unplugged. Trigger
+/// only when no external display remains online/active, the lid is confirmed
+/// open, and an offline built-in panel exists (owned or discovered).
+pub fn unplug_recovery_candidates(
+    displays: Vec<DisplayConnectionState>,
+    lid_closed: Option<bool>,
+    sleeping: bool,
+    connection_busy: bool,
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if sleeping || connection_busy || lid_closed != .Some(false) { return out }
+    let external_online = false
+    for d in displays {
+        if !d.built_in && d.online && d.active { external_online = true }
+    }
+    if external_online { return out }
+    for d in displays {
+        if d.built_in && !(d.online && d.active) { out.push(d.uuid) }
+    }
+    out
+}
+
+pub const AUTO_RECOVERY_MAX_ATTEMPTS: u64 = 5u64
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct AutoRecoveryBudget {
+    pub active: bool
+    pub attempts: u64
+    pub exhausted: bool
+}
+
+pub fn new_auto_recovery_budget() -> AutoRecoveryBudget {
+    AutoRecoveryBudget { active: false, attempts: 0u64, exhausted: false }
+}
+
+pub fn auto_recovery_begin_budget() -> AutoRecoveryBudget {
+    AutoRecoveryBudget { active: true, attempts: 0u64, exhausted: false }
+}
+
+/// First attempt is immediate; failed attempts back off 250, 600, 1200, 2500 ms.
+pub fn auto_recovery_delay_ms(b: AutoRecoveryBudget) -> Option<u64> {
+    if !b.active || b.exhausted { return .None }
+    match b.attempts {
+        0u64 => .Some(0u64),
+        1u64 => .Some(250u64),
+        2u64 => .Some(600u64),
+        3u64 => .Some(1200u64),
+        4u64 => .Some(2500u64),
+        _ => .None,
+    }
+}
+
+pub fn auto_recovery_record_attempt(b: AutoRecoveryBudget) -> Option<AutoRecoveryBudget> {
+    if !b.active || b.exhausted || b.attempts >= AUTO_RECOVERY_MAX_ATTEMPTS { return .None }
+    let attempts = b.attempts + 1u64
+    .Some(AutoRecoveryBudget {
+        active: true,
+        attempts,
+        exhausted: attempts >= AUTO_RECOVERY_MAX_ATTEMPTS,
+    })
+}
+
+pub fn auto_recovery_safe(b: AutoRecoveryBudget) -> bool {
+    if b.attempts > AUTO_RECOVERY_MAX_ATTEMPTS { return false }
+    if b.exhausted && (!b.active || b.attempts != AUTO_RECOVERY_MAX_ATTEMPTS) { return false }
+    if !b.active && (b.attempts != 0u64 || b.exhausted) { return false }
+    true
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AutoRecoveryEvent {
+    Start
+    Attempt
+    Succeed
+    Cancel
+}
+
+pub fn auto_recovery_actions(b: AutoRecoveryBudget) -> Vec<AutoRecoveryEvent> {
+    let out: Vec<AutoRecoveryEvent> = []
+    if !b.active {
+        out.push(AutoRecoveryEvent.Start)
+    } else if !b.exhausted {
+        out.push(AutoRecoveryEvent.Attempt)
+    }
+    out.push(AutoRecoveryEvent.Succeed)
+    out.push(AutoRecoveryEvent.Cancel)
+    out
+}
+
+pub fn auto_recovery_step(b: AutoRecoveryBudget, event: AutoRecoveryEvent) -> Option<AutoRecoveryBudget> {
+    match event {
+        AutoRecoveryEvent.Start => if !b.active { .Some(auto_recovery_begin_budget()) } else { .None },
+        AutoRecoveryEvent.Attempt => auto_recovery_record_attempt(b),
+        AutoRecoveryEvent.Succeed => .Some(new_auto_recovery_budget()),
+        AutoRecoveryEvent.Cancel => .Some(new_auto_recovery_budget()),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PanelWakeBudget {
+    pub attempts: u64
+    pub in_flight: bool
+    pub last_attempt_sec: i64
+    pub has_attempt: bool
+}
+
+pub fn new_wake_budget() -> PanelWakeBudget {
+    PanelWakeBudget { attempts: 0u64, in_flight: false, last_attempt_sec: 0i64, has_attempt: false }
+}
+
+pub fn wake_budget_begin(budget: PanelWakeBudget, now_sec: i64) -> Option<PanelWakeBudget> {
+    if now_sec < 0i64 || budget.in_flight || budget.attempts >= 2u64 { return .None }
+    if budget.has_attempt {
+        let delta = now_sec - budget.last_attempt_sec
+        if delta < 4i64 { return .None }
+    }
+    .Some(PanelWakeBudget {
+        attempts: budget.attempts + 1u64,
+        in_flight: true,
+        last_attempt_sec: now_sec,
+        has_attempt: true,
+    })
+}
+
+pub fn wake_budget_finish(budget: PanelWakeBudget) -> PanelWakeBudget {
+    PanelWakeBudget { in_flight: false, ..budget }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CapturedPanel {
+    pub uuid: u32
+    pub identity: DisplayIdentity
+}
+
+pub fn panel_conflicts(c: CapturedPanel, current_uuid: Option<u32>, current: DisplayIdentity, builtin_flag: i32) -> bool {
+    if current.display_id != c.identity.display_id { return true }
+    if builtin_flag == 0i32 || builtin_flag < -1i32 || builtin_flag > 1i32 { return true }
+    if current_uuid is .Some(u) { if u != c.uuid { return true } }
+    if current.vendor != 0u32 && current.vendor != 0xffffffffu32 && current.vendor != c.identity.vendor { return true }
+    if current.model != 0u32 && current.model != 0xffffffffu32 && current.model != c.identity.model { return true }
+    if current.serial != 0xffffffffu32 && current.serial != c.identity.serial { return true }
+    false
+}
+
+pub fn captured_panel_resolve(
+    c: CapturedPanel,
+    owned: bool,
+    kernel_matches: bool,
+    wake_accepted: bool,
+    is_listed: bool,
+    current_uuid: Option<u32>,
+    current: DisplayIdentity,
+    builtin_flag: i32,
+) -> Option<u32> {
+    if !owned || !kernel_matches || !wake_accepted || is_listed { return .None }
+    if panel_conflicts(c, current_uuid, current, builtin_flag) { return .None }
+    .Some(c.identity.display_id)
+}
+
+/// Ownership-tracked disconnect / wake / reconnect state machine used by model checking.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RecoveryPhase {
+    Connected
+    DisconnectedOwned
+    WakeInFlight
+    WakeAccepted
+    Reconnecting
+    Failed
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RecoveryAction {
+    Disconnect
+    RequestWake
+    WakeSucceeded
+    WakeFailed
+    Reconcile
+    Restore
+    Reset
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct RecoveryState {
+    pub phase: RecoveryPhase
+    pub owned: bool
+    pub attempts: u64
+    pub lid_closed: bool
+    pub sleeping: bool
+    pub wake_accepted: bool
+    pub last_attempt_sec: i64
+    pub has_attempt: bool
+}
+
+pub fn new_recovery_state() -> RecoveryState {
+    RecoveryState {
+        phase: RecoveryPhase.Connected,
+        owned: false,
+        attempts: 0u64,
+        lid_closed: false,
+        sleeping: false,
+        wake_accepted: false,
+        last_attempt_sec: 0i64,
+        has_attempt: false,
+    }
+}
+
+pub fn recovery_actions(s: RecoveryState) -> Vec<RecoveryAction> {
+    let acts: Vec<RecoveryAction> = []
+    match s.phase {
+        RecoveryPhase.Connected => acts.push(RecoveryAction.Disconnect),
+        RecoveryPhase.DisconnectedOwned => {
+            acts.push(RecoveryAction.RequestWake)
+            acts.push(RecoveryAction.Restore)
+        },
+        RecoveryPhase.WakeInFlight => {
+            acts.push(RecoveryAction.WakeSucceeded)
+            acts.push(RecoveryAction.WakeFailed)
+        },
+        RecoveryPhase.WakeAccepted => {
+            acts.push(RecoveryAction.Reconcile)
+            acts.push(RecoveryAction.Restore)
+        },
+        RecoveryPhase.Reconnecting => {
+            acts.push(RecoveryAction.Reconcile)
+            acts.push(RecoveryAction.Restore)
+        },
+        RecoveryPhase.Failed => {
+            acts.push(RecoveryAction.Restore)
+            acts.push(RecoveryAction.Reset)
+        },
+    }
+    acts.push(RecoveryAction.Reset)
+    acts
+}
+
+pub fn recovery_step(s: RecoveryState, action: RecoveryAction) -> Option<RecoveryState> {
+    if action == RecoveryAction.Reset { return .Some(new_recovery_state()) }
+    match (s.phase, action) {
+        (RecoveryPhase.Connected, RecoveryAction.Disconnect) => .Some(RecoveryState {
+            phase: RecoveryPhase.DisconnectedOwned,
+            owned: true,
+            attempts: 0u64,
+            lid_closed: s.lid_closed,
+            sleeping: s.sleeping,
+            wake_accepted: false,
+            last_attempt_sec: 0i64,
+            has_attempt: false,
+        }),
+        (RecoveryPhase.DisconnectedOwned, RecoveryAction.RequestWake) => {
+            if !s.owned || s.lid_closed || s.sleeping || s.attempts >= 2u64 { return .None }
+            let budget = PanelWakeBudget {
+                attempts: s.attempts,
+                in_flight: false,
+                last_attempt_sec: s.last_attempt_sec,
+                has_attempt: s.has_attempt,
+            }
+            let next = wake_budget_begin(budget, s.last_attempt_sec + 4i64) ?? return .None
+            .Some(RecoveryState {
+                phase: RecoveryPhase.WakeInFlight,
+                owned: s.owned,
+                attempts: next.attempts,
+                lid_closed: s.lid_closed,
+                sleeping: s.sleeping,
+                wake_accepted: false,
+                last_attempt_sec: next.last_attempt_sec,
+                has_attempt: next.has_attempt,
+            })
+        },
+        (RecoveryPhase.DisconnectedOwned, RecoveryAction.Restore) => .Some(RecoveryState {
+            phase: RecoveryPhase.Reconnecting, owned: true, ..s
+        }),
+        (RecoveryPhase.WakeInFlight, RecoveryAction.WakeSucceeded) => .Some(RecoveryState {
+            phase: RecoveryPhase.WakeAccepted, wake_accepted: true, ..s
+        }),
+        (RecoveryPhase.WakeInFlight, RecoveryAction.WakeFailed) => {
+            let phase = if s.attempts < 2u64 { RecoveryPhase.DisconnectedOwned } else { RecoveryPhase.Failed }
+            .Some(RecoveryState { phase, wake_accepted: false, ..s })
+        },
+        (RecoveryPhase.WakeAccepted, RecoveryAction.Reconcile) => .Some(RecoveryState {
+            phase: RecoveryPhase.Reconnecting, ..s
+        }),
+        (RecoveryPhase.WakeAccepted, RecoveryAction.Restore) => .Some(RecoveryState {
+            phase: RecoveryPhase.Reconnecting, ..s
+        }),
+        (RecoveryPhase.Reconnecting, RecoveryAction.Reconcile) => .Some(RecoveryState {
+            phase: RecoveryPhase.Connected, owned: false, attempts: 0u64, wake_accepted: false, ..s
+        }),
+        (RecoveryPhase.Reconnecting, RecoveryAction.Restore) => .None,
+        (RecoveryPhase.Failed, RecoveryAction.Restore) => .Some(RecoveryState {
+            phase: RecoveryPhase.Reconnecting, ..s
+        }),
+        _ => .None,
+    }
+}
+
+pub fn recovery_safe(s: RecoveryState) -> bool {
+    if s.attempts > 2u64 { return false }
+    if s.phase == RecoveryPhase.WakeInFlight && s.lid_closed { return false }
+    if s.phase == RecoveryPhase.WakeInFlight && s.sleeping { return false }
+    if s.wake_accepted && s.phase == RecoveryPhase.WakeInFlight { return false }
+    if (s.phase == RecoveryPhase.WakeInFlight || s.phase == RecoveryPhase.WakeAccepted || s.phase == RecoveryPhase.Reconnecting) && !s.owned {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Persisted owned-disconnected displays and offline built-in detection
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct OwnedDisplay {
+    pub uuid: str
+    pub display_id: i32
+    pub name: str
+    pub builtin: bool
+}
+
+pub fn owned_display_valid(d: OwnedDisplay) -> bool {
+    !d.uuid.is_empty() && d.uuid.len() <= 64u64 && d.name.len() <= 160u64 && d.display_id >= 0i32
+}
+
+pub fn owned_display_matches(a: OwnedDisplay, uuid: str, display_id: i32) -> bool {
+    (uuid.len() > 0u64 && a.uuid == uuid) || (display_id > 0i32 && a.display_id == display_id)
+}
+
+/// Deduplicate by UUID or display ID while keeping the newest record, capped at 64.
+pub fn owned_displays_clean(list: Vec<OwnedDisplay>) -> Vec<OwnedDisplay> {
+    let out: Vec<OwnedDisplay> = []
+    for d in list {
+        if !owned_display_valid(d) { continue }
+        let next: Vec<OwnedDisplay> = []
+        for existing in out {
+            if !owned_display_matches(existing, d.uuid, d.display_id) {
+                next.push(existing.clone())
+            }
+        }
+        if next.len() < 64u64 {
+            next.push(d.clone())
+            out = next
+        }
+    }
+    out
+}
+
+pub fn owned_displays_has(list: Vec<OwnedDisplay>, uuid: str, display_id: i32) -> bool {
+    for d in list {
+        if owned_display_matches(d, uuid, display_id) { return true }
+    }
+    false
+}
+
+pub fn owned_displays_add(list: Vec<OwnedDisplay>, record: OwnedDisplay) -> Vec<OwnedDisplay> {
+    if !owned_display_valid(record) { return owned_displays_clean(list) }
+    let next: Vec<OwnedDisplay> = []
+    for d in list {
+        if !owned_display_matches(d, record.uuid, record.display_id) {
+            next.push(d.clone())
+        }
+    }
+    next.push(record.clone())
+    owned_displays_clean(next)
+}
+
+pub fn owned_displays_remove(list: Vec<OwnedDisplay>, uuid: str, display_id: i32) -> Vec<OwnedDisplay> {
+    let next: Vec<OwnedDisplay> = []
+    for d in list {
+        if !owned_display_matches(d, uuid, display_id) {
+            next.push(d.clone())
+        }
+    }
+    next
+}
+
+/// A built-in panel card stays visible while offline when the lid is open or
+/// the panel is already tracked as owned (unless the lid is closed and unknown).
+pub fn offline_builtin_visible(lid_closed: Option<bool>, owned: bool) -> bool {
+    owned || lid_closed != .Some(true)
+}
+
+// ---------------------------------------------------------------------------
+// Resolution modes and 15-second Keep / Revert state machine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FavoriteResolution {
+    pub width: u64
+    pub height: u64
+    pub pixel_width: u64
+    pub pixel_height: u64
+    pub refresh_milli_hz: u64
+}
+
+pub fn resolution_valid(r: FavoriteResolution) -> bool {
+    r.width >= 1u64 && r.width <= 65536u64
+        && r.height >= 1u64 && r.height <= 65536u64
+        && r.pixel_width >= 1u64 && r.pixel_width <= 65536u64
+        && r.pixel_height >= 1u64 && r.pixel_height <= 65536u64
+        && r.refresh_milli_hz <= 2000000u64
+}
+
+pub fn resolution_same_geometry(a: FavoriteResolution, b: FavoriteResolution) -> bool {
+    a.width == b.width && a.height == b.height && a.pixel_width == b.pixel_width && a.pixel_height == b.pixel_height
+}
+
+pub fn resolution_title(r: FavoriteResolution) -> str {
+    "${r.width} × ${r.height}"
+}
+
+pub fn resolution_detail(r: FavoriteResolution) -> str {
+    let density = if r.pixel_width > r.width { "HiDPI" } else { "Standard" }
+    if r.refresh_milli_hz == 0u64 { return density }
+    let hz = r.refresh_milli_hz.to_f64() / 1000.0
+    "${density} · ${hz} Hz"
+}
+
+pub fn refresh_options(modes: Vec<FavoriteResolution>, current: FavoriteResolution) -> Vec<FavoriteResolution> {
+    let out: Vec<FavoriteResolution> = []
+    for m in modes {
+        if resolution_same_geometry(m, current) && !out.contains(m) { out.push(m) }
+    }
+    out.sort_by { a, b => a.refresh_milli_hz.cmp(b.refresh_milli_hz) }
+    out
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ResolutionPreview {
+    pub active: bool
+    pub original_mode: i32
+    pub requested_mode: i32
+    pub seconds_remaining: u32
+}
+
+pub fn idle_resolution() -> ResolutionPreview {
+    ResolutionPreview { active: false, original_mode: 0i32, requested_mode: 0i32, seconds_remaining: 0u32 }
+}
+
+pub fn start_resolution_preview(original_mode: i32, requested_mode: i32) -> ResolutionPreview {
+    ResolutionPreview {
+        active: true,
+        original_mode,
+        requested_mode,
+        seconds_remaining: RESOLUTION_PREVIEW_SECONDS,
+    }
+}
+
+pub fn tick_resolution_preview(s: ResolutionPreview) -> ResolutionPreview {
+    if !s.active { return s }
+    if s.seconds_remaining <= 1u32 {
+        idle_resolution()
+    } else {
+        ResolutionPreview { seconds_remaining: s.seconds_remaining - 1u32, ..s }
+    }
+}
+
+pub fn resolution_timed_out(s: ResolutionPreview) -> bool {
+    s.active && s.seconds_remaining == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Presets, progress and plans
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct PresetDisplay {
+    pub uuid: str
+    pub name: str
+    pub brightness: f64
+    pub volume: Option<f64>
+}
+
+pub fn preset_display_valid(d: PresetDisplay) -> bool {
+    if d.uuid.is_empty() || d.name.is_empty() || d.name.len() > 256u64 { return false }
+    if d.brightness < 0.0 || d.brightness > 1.0 { return false }
+    if d.volume is .Some(v) { if v < 0.0 || v > 1.0 { return false } }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayPreset {
+    pub id: str
+    pub name: str
+    pub displays: Vec<PresetDisplay>
+}
+
+pub fn normalize_preset_name(raw: str) -> Option<str> {
+    let name = raw.trim()
+    if name.is_empty() || name.len() > 40u64 { return .None }
+    for i in 0..name.len() { let b = name.byte(i); if b < 32u8 || b == 127u8 { return .None } }
+    .Some(name)
+}
+
+pub fn presets_valid(presets: Vec<DisplayPreset>) -> bool {
+    if presets.len() > MAX_PRESETS { return false }
+    let seen_names: Vec<str> = []
+    let seen_ids: Vec<str> = []
+    for p in presets {
+        if !seen_ids.contains(p.id) { seen_ids.push(p.id.clone()) }
+        else { return false }
+        if p.name.is_empty() || p.name.len() > 40u64 || p.displays.is_empty() || p.displays.len() > 64u64 { return false }
+        let lower = p.name.lower()
+        if seen_names.contains(lower) { return false }
+        seen_names.push(lower)
+        let seen_displays: Vec<str> = []
+        for d in p.displays {
+            if !preset_display_valid(d) || seen_displays.contains(d.uuid) { return false }
+            seen_displays.push(d.uuid.clone())
+        }
+    }
+    true
+}
+
+/// Returns None on success, or a human-readable validation error.
+pub fn preset_library_error(presets: Vec<DisplayPreset>, name: str, displays: Vec<PresetDisplay>, excluding_id: str) -> Option<str> {
+    let clean = normalize_preset_name(name) ?? return .Some("Use a preset name with 1–40 characters.")
+    if presets.len() >= MAX_PRESETS { return .Some("You can save up to 12 presets. Delete one to make room.") }
+    for p in presets {
+        if p.id != excluding_id && p.name.lower() == clean.lower() {
+            return .Some("A preset with this name already exists.")
+        }
+    }
+    if displays.is_empty() || displays.len() > 64u64 { return .Some("Saved preset display data is invalid.") }
+    let seen: Vec<str> = []
+    for d in displays {
+        if !preset_display_valid(d) || seen.contains(d.uuid) { return .Some("Saved preset display data is invalid.") }
+        seen.push(d.uuid.clone())
+    }
+    .None
+}
+
+pub fn preset_library_save(presets: Vec<DisplayPreset>, id: str, name: str, displays: Vec<PresetDisplay>) -> Option<Vec<DisplayPreset>> {
+    if preset_library_error(presets, name, displays, "").is_some() { return .None }
+    let clean = normalize_preset_name(name) ?? return .None
+    let out = presets.clone()
+    out.push(DisplayPreset { id: id.clone(), name: clean, displays: displays.clone() })
+    .Some(out)
+}
+
+pub fn preset_library_rename(presets: Vec<DisplayPreset>, id: str, name: str) -> Option<Vec<DisplayPreset>> {
+    let clean = normalize_preset_name(name) ?? return .None
+    let out = presets.clone()
+    let idx: Option<u64> = .None
+    for i in 0..out.len() {
+        if out[i].id == id { idx = .Some(i) }
+    }
+    let ix = idx ?? return .None
+    for p in out {
+        if p.id != id && p.name.lower() == clean.lower() { return .None }
+    }
+    let old = out[ix].clone()
+    out[ix] = DisplayPreset { id: old.id, name: clean, displays: old.displays }
+    .Some(out)
+}
+
+pub fn preset_library_delete(presets: Vec<DisplayPreset>, id: str) -> Vec<DisplayPreset> {
+    let out: Vec<DisplayPreset> = []
+    for p in presets {
+        if p.id != id { out.push(p.clone()) }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum PresetControl { Brightness, Volume }
+
+@derive(Eq, Show)
+pub struct PresetPlanStep {
+    pub step_id: u64
+    pub display_uuid: str
+    pub control: PresetControl
+    pub value: f64
+}
+
+pub struct PresetPlan {
+    pub steps: Vec<PresetPlanStep>
+    pub skipped_controls: u64
+}
+
+pub fn plan_preset(preset: DisplayPreset, available_uuids: Vec<str>, volume_supported: Vec<bool>) -> PresetPlan {
+    let steps: Vec<PresetPlanStep> = []
+    let skipped: u64 = 0u64
+    let next_id: u64 = 1u64
+    for d in preset.displays {
+        let found: Option<u64> = .None
+        for i in 0..available_uuids.len() {
+            if available_uuids[i] == d.uuid { found = .Some(i) }
+        }
+        let ai = found ?? {
+            if d.volume is .Some(_) { skipped += 2u64 } else { skipped += 1u64 }
+            continue
+        }
+        let du = d.uuid.clone()
+        steps.push(PresetPlanStep { step_id: next_id, display_uuid: du.clone(), control: PresetControl.Brightness, value: d.brightness })
+        next_id += 1u64
+        if d.volume is .Some(v) {
+            let supports = volume_supported.get(ai) ?? false
+            if supports {
+                steps.push(PresetPlanStep { step_id: next_id, display_uuid: du, control: PresetControl.Volume, value: v })
+                next_id += 1u64
+            } else {
+                skipped += 1u64
+            }
+        }
+    }
+    PresetPlan { steps, skipped_controls: skipped }
+}
+
+/// Token-guarded progress: duplicate or stale callbacks cannot complete a later batch.
+@derive(Copy, Eq, Show)
+pub struct PresetProgress {
+    pub token: u64
+    pub pending_steps: u64
+    pub total_steps: u64
+    pub failures: u64
+}
+
+pub fn preset_progress_new(token: u64, total_steps: u64) -> PresetProgress {
+    PresetProgress { token, pending_steps: total_steps, total_steps, failures: 0u64 }
+}
+
+pub fn preset_progress_finish(p: PresetProgress, token: u64, success: bool) -> Option<PresetProgress> {
+    if token != p.token || p.pending_steps == 0u64 { return .None }
+    .Some(PresetProgress {
+        token: p.token,
+        pending_steps: p.pending_steps - 1u64,
+        total_steps: p.total_steps,
+        failures: p.failures + if success { 0u64 } else { 1u64 },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Brightness link selection and display personalization
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrightnessLinkMode { All, Selected }
+
+@derive(Eq, Show, std.Json)
+pub struct BrightnessLinkSelection {
+    pub schema: u64
+    pub mode: BrightnessLinkMode
+    pub display_uuids: Vec<str>
+}
+
+pub fn new_link_selection() -> BrightnessLinkSelection {
+    BrightnessLinkSelection { schema: 1u64, mode: BrightnessLinkMode.All, display_uuids: [] }
+}
+
+pub fn link_selection_valid(s: BrightnessLinkSelection) -> bool {
+    if s.schema != 1u64 || s.display_uuids.len() > 64u64 { return false }
+    let seen: Vec<str> = []
+    for u in s.display_uuids {
+        if !is_uuid(u) || seen.contains(u) { return false }
+        seen.push(u.clone())
+    }
+    true
+}
+
+pub fn link_selection_includes(s: BrightnessLinkSelection, uuid: str) -> bool {
+    s.mode == BrightnessLinkMode.All || (is_uuid(uuid) && s.display_uuids.contains(uuid))
+}
+
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else {
+            let digit = b >= 48u8 && b <= 57u8
+            let upper = b >= 65u8 && b <= 70u8
+            let lower = b >= 97u8 && b <= 102u8
+            if !digit && !upper && !lower { return false }
+        }
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PersonalizationEntry {
+    pub uuid: str
+    pub name: Option<str>
+    pub favorites: Vec<FavoriteResolution>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayPersonalization {
+    pub schema: u64
+    pub displays: Vec<PersonalizationEntry>
+}
+
+pub fn new_personalization() -> DisplayPersonalization {
+    DisplayPersonalization { schema: 1u64, displays: [] }
+}
+
+pub fn personalization_entry(p: DisplayPersonalization, uuid: str) -> PersonalizationEntry {
+    for e in p.displays {
+        if e.uuid == uuid { return e.clone() }
+    }
+    PersonalizationEntry { uuid: uuid.clone(), name: .None, favorites: [] }
+}
+
+pub fn personalization_valid_name(raw: str) -> Option<str> {
+    let name = raw.trim()
+    if name.len() > 40u64 { return .None }
+    for i in 0..name.len() { let b = name.byte(i); if b < 32u8 || b == 127u8 { return .None } }
+    .Some(name)
+}
+
+pub fn personalization_rename(p: DisplayPersonalization, uuid: str, name: str) -> Option<DisplayPersonalization> {
+    if !is_uuid(uuid) { return .None }
+    let clean = personalization_valid_name(name) ?? return .None
+    let out = p.clone()
+    let found: Option<u64> = .None
+    for i in 0..out.displays.len() {
+        if out.displays[i].uuid == uuid { found = .Some(i) }
+    }
+    if found is .Some(ix) {
+        let old = out.displays[ix].clone()
+        out.displays[ix] = PersonalizationEntry { uuid: old.uuid, name: if clean.is_empty() { .None } else { .Some(clean) }, favorites: old.favorites }
+    } else if !clean.is_empty() {
+        if out.displays.len() >= MAX_PERSONALIZED_DISPLAYS { return .None }
+        out.displays.push(PersonalizationEntry { uuid: uuid.clone(), name: .Some(clean), favorites: [] })
+    }
+    .Some(out)
+}
+
+pub fn personalization_set_favorite(p: DisplayPersonalization, uuid: str, mode: FavoriteResolution, enabled: bool) -> Option<DisplayPersonalization> {
+    if !is_uuid(uuid) || !resolution_valid(mode) { return .None }
+    let out = p.clone()
+    let found: Option<u64> = .None
+    for i in 0..out.displays.len() {
+        if out.displays[i].uuid == uuid { found = .Some(i) }
+    }
+    let ix = found ?? {
+        if !enabled { return .Some(out) }
+        if out.displays.len() >= MAX_PERSONALIZED_DISPLAYS { return .None }
+        out.displays.push(PersonalizationEntry { uuid: uuid.clone(), name: .None, favorites: [] })
+        out.displays.len() - 1u64
+    }
+    let entry = out.displays[ix].clone()
+    let favs: Vec<FavoriteResolution> = []
+    if enabled {
+        if !entry.favorites.contains(mode) {
+            if entry.favorites.len() >= MAX_FAVORITES { return .None }
+            for f in entry.favorites { favs.push(f) }
+            favs.push(mode)
+        } else {
+            for f in entry.favorites { favs.push(f) }
+        }
+    } else {
+        for f in entry.favorites { if f != mode { favs.push(f) } }
+    }
+    out.displays[ix] = PersonalizationEntry { uuid: entry.uuid, name: entry.name, favorites: favs }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Preset schedules
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScheduleRecurrence { Daily, Weekdays, Weekends }
+
+pub fn schedule_recurrence_title(r: ScheduleRecurrence) -> str {
+    match r {
+        ScheduleRecurrence.Daily => "Every day",
+        ScheduleRecurrence.Weekdays => "Weekdays",
+        ScheduleRecurrence.Weekends => "Weekends",
+    }
+}
+
+/// Monday=0 … Sunday=6.
+pub fn recurrence_includes(r: ScheduleRecurrence, weekday_monday_zero: u8) -> bool {
+    match r {
+        ScheduleRecurrence.Daily => true,
+        ScheduleRecurrence.Weekdays => weekday_monday_zero <= 4u8,
+        ScheduleRecurrence.Weekends => weekday_monday_zero >= 5u8,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PresetSchedule {
+    pub id: str
+    pub preset_id: str
+    pub hour: u64
+    pub minute: u64
+    pub recurrence: ScheduleRecurrence
+    pub enabled: bool
+}
+
+pub fn schedule_valid(s: PresetSchedule) -> bool {
+    s.hour <= 23u64 && s.minute <= 59u64
+}
+
+pub fn schedule_time_title(s: PresetSchedule) -> str {
+    let hh = if s.hour < 10u64 { "0${s.hour}" } else { "${s.hour}" }
+    let mm = if s.minute < 10u64 { "0${s.minute}" } else { "${s.minute}" }
+    "${hh}:${mm}"
+}
+
+pub fn schedule_matches_minute(s: PresetSchedule, weekday_monday_zero: u8, hour: u64, minute: u64) -> bool {
+    s.enabled && schedule_valid(s) && recurrence_includes(s.recurrence, weekday_monday_zero)
+        && s.hour == hour && s.minute == minute
+}
+
+@derive(Eq, Show)
+pub struct ScheduleLibrary {
+    pub schema: u64
+    pub schedules: Vec<PresetSchedule>
+}
+
+pub fn new_schedule_library() -> ScheduleLibrary { ScheduleLibrary { schema: 1u64, schedules: [] } }
+
+pub fn schedule_library_error(lib: ScheduleLibrary, schedule: PresetSchedule, replacing: bool) -> Option<str> {
+    if !schedule_valid(schedule) { return .Some("Choose an hour from 0–23 and a minute from 0–59.") }
+    let exists = false
+    for s in lib.schedules { if s.id == schedule.id { exists = true } }
+    if exists && !replacing { return .Some("Saved schedules could not be read. The original data has been kept.") }
+    if !exists && replacing { return .Some("This schedule no longer exists.") }
+    if !exists && lib.schedules.len() >= 12u64 { return .Some("You can save up to 12 schedules. Delete one to make room.") }
+    .None
+}
+
+pub fn schedule_library_save(lib: ScheduleLibrary, schedule: PresetSchedule, replacing: bool) -> Option<ScheduleLibrary> {
+    if schedule_library_error(lib, schedule, replacing).is_some() { return .None }
+    let out = lib.clone()
+    let found = false
+    for i in 0..out.schedules.len() {
+        if out.schedules[i].id == schedule.id {
+            out.schedules[i] = schedule.clone()
+            found = true
+        }
+    }
+    if !found { out.schedules.push(schedule.clone()) }
+    .Some(out)
+}
+
+pub fn schedule_library_set_enabled(lib: ScheduleLibrary, id: str, enabled: bool) -> Option<ScheduleLibrary> {
+    let out = lib.clone()
+    let found = false
+    for i in 0..out.schedules.len() {
+        if out.schedules[i].id == id {
+            let old = out.schedules[i].clone()
+            out.schedules[i] = PresetSchedule { id: old.id, preset_id: old.preset_id, hour: old.hour, minute: old.minute, recurrence: old.recurrence, enabled }
+            found = true
+        }
+    }
+    if found { .Some(out) } else { .None }
+}
+
+pub fn schedule_library_delete(lib: ScheduleLibrary, id: str) -> ScheduleLibrary {
+    let schedules: Vec<PresetSchedule> = []
+    for s in lib.schedules { if s.id != id { schedules.push(s.clone()) } }
+    ScheduleLibrary { schema: lib.schema, schedules }
+}
+
+/// High-water day key prevents re-running after a clock rollback or duplicate tick.
+@derive(Eq, Show)
+pub struct ScheduleOccurrences {
+    pub schema: u64
+    pub handled_ids: Vec<str>
+    pub handled_days: Vec<i64>
+}
+
+pub fn new_schedule_occurrences() -> ScheduleOccurrences {
+    ScheduleOccurrences { schema: 1u64, handled_ids: [], handled_days: [] }
+}
+
+pub fn occurrences_has_handled(o: ScheduleOccurrences, id: str, day_index: i64) -> bool {
+    for i in 0..o.handled_ids.len() {
+        if o.handled_ids[i] == id {
+            return day_index <= o.handled_days[i]
+        }
+    }
+    false
+}
+
+pub fn occurrences_consume(o: ScheduleOccurrences, id: str, day_index: i64) -> ScheduleOccurrences {
+    let out = o.clone()
+    for i in 0..out.handled_ids.len() {
+        if out.handled_ids[i] == id {
+            if day_index > out.handled_days[i] { out.handled_days[i] = day_index }
+            return out
+        }
+    }
+    if out.handled_ids.len() < 1024u64 {
+        out.handled_ids.push(id.clone())
+        out.handled_days.push(day_index)
+    }
+    out
+}
+
+pub fn occurrences_retain(o: ScheduleOccurrences, ids: Vec<str>) -> ScheduleOccurrences {
+    let new_ids: Vec<str> = []
+    let new_days: Vec<i64> = []
+    for i in 0..o.handled_ids.len() {
+        if ids.contains(o.handled_ids[i]) {
+            new_ids.push(o.handled_ids[i].clone())
+            new_days.push(o.handled_days[i])
+        }
+    }
+    ScheduleOccurrences { schema: o.schema, handled_ids: new_ids, handled_days: new_days }
+}
+
+// ---------------------------------------------------------------------------
+// Editable global shortcuts
+// ---------------------------------------------------------------------------
+
+pub const SHORTCUT_COUNT: u64 = 9u64
+pub const MOD_CTRL: u8 = 1u8
+pub const MOD_OPT: u8 = 2u8
+pub const MOD_SHIFT: u8 = 4u8
+pub const MOD_CMD: u8 = 8u8
+pub const DEFAULT_MODS: u8 = 11u8 // Ctrl + Opt + Cmd
+
+pub fn shortcut_action_title(index: u64) -> str {
+    match index {
+        0u64 => "Restore displays",
+        1u64 => "Brightness up",
+        2u64 => "Brightness down",
+        3u64 => "Volume down",
+        4u64 => "Volume up",
+        5u64 => "Mute / unmute",
+        6u64 => "First preset",
+        7u64 => "Second preset",
+        8u64 => "Third preset",
+        _ => "Unknown shortcut",
+    }
+}
+
+pub fn shortcut_default_key(index: u64) -> u32 {
+    match index {
+        0u64 => 15u32,  // R
+        1u64 => 126u32, // Up
+        2u64 => 125u32, // Down
+        3u64 => 123u32, // Left
+        4u64 => 124u32, // Right
+        5u64 => 46u32,  // M
+        6u64 => 18u32,  // 1
+        7u64 => 19u32,  // 2
+        8u64 => 20u32,  // 3
+        _ => 0u32,
+    }
+}
+
+pub fn shortcut_key_label(code: u32) -> str {
+    match code {
+        126u32 => "↑",
+        125u32 => "↓",
+        123u32 => "←",
+        124u32 => "→",
+        49u32 => "Space",
+        36u32 => "Return",
+        48u32 => "Tab",
+        51u32 => "Delete",
+        53u32 => "Esc",
+        115u32 => "Home",
+        119u32 => "End",
+        116u32 => "Page Up",
+        121u32 => "Page Down",
+        122u32 => "F1",
+        120u32 => "F2",
+        99u32 => "F3",
+        118u32 => "F4",
+        96u32 => "F5",
+        97u32 => "F6",
+        98u32 => "F7",
+        100u32 => "F8",
+        101u32 => "F9",
+        109u32 => "F10",
+        103u32 => "F11",
+        111u32 => "F12",
+        0u32 => "A",
+        1u32 => "S",
+        2u32 => "D",
+        3u32 => "F",
+        4u32 => "H",
+        5u32 => "G",
+        6u32 => "Z",
+        7u32 => "X",
+        8u32 => "C",
+        9u32 => "V",
+        11u32 => "B",
+        12u32 => "Q",
+        13u32 => "W",
+        14u32 => "E",
+        15u32 => "R",
+        16u32 => "Y",
+        17u32 => "T",
+        18u32 => "1",
+        19u32 => "2",
+        20u32 => "3",
+        21u32 => "4",
+        22u32 => "6",
+        23u32 => "5",
+        24u32 => "=",
+        25u32 => "9",
+        26u32 => "7",
+        27u32 => "-",
+        28u32 => "8",
+        29u32 => "0",
+        30u32 => "]",
+        31u32 => "O",
+        32u32 => "U",
+        33u32 => "[",
+        34u32 => "I",
+        35u32 => "P",
+        37u32 => "L",
+        38u32 => "J",
+        39u32 => "'",
+        40u32 => "K",
+        41u32 => ";",
+        42u32 => "\\",
+        43u32 => ",",
+        44u32 => "/",
+        45u32 => "N",
+        46u32 => "M",
+        47u32 => ".",
+        _ => "?",
+    }
+}
+
+pub fn shortcut_key_code_for_label(label: str) -> u32 {
+    let codes: [u32; 64] = [
+        126u32, 125u32, 123u32, 124u32,
+        0u32, 11u32, 8u32, 2u32, 14u32, 3u32, 5u32, 4u32, 34u32,
+        38u32, 40u32, 37u32, 46u32, 45u32, 31u32, 35u32,
+        12u32, 15u32, 1u32, 17u32, 32u32, 9u32, 13u32, 7u32,
+        16u32, 6u32,
+        29u32, 18u32, 19u32, 20u32, 21u32, 23u32, 22u32, 26u32,
+        28u32, 25u32,
+        122u32, 120u32, 99u32, 118u32, 96u32, 97u32, 98u32,
+        100u32, 101u32, 109u32, 103u32, 111u32,
+        49u32, 115u32, 119u32, 116u32, 121u32, 47u32, 43u32,
+        30u32, 33u32, 39u32, 41u32, 42u32,
+    ]
+    for code in codes {
+        if shortcut_key_label(code) == label { return code }
+    }
+    0u32
+}
+
+pub fn shortcut_key_is_listed(code: u32) -> bool {
+    let codes: [u32; 64] = [
+        126u32, 125u32, 123u32, 124u32,
+        0u32, 11u32, 8u32, 2u32, 14u32, 3u32, 5u32, 4u32, 34u32,
+        38u32, 40u32, 37u32, 46u32, 45u32, 31u32, 35u32,
+        12u32, 15u32, 1u32, 17u32, 32u32, 9u32, 13u32, 7u32,
+        16u32, 6u32,
+        29u32, 18u32, 19u32, 20u32, 21u32, 23u32, 22u32, 26u32,
+        28u32, 25u32,
+        122u32, 120u32, 99u32, 118u32, 96u32, 97u32, 98u32,
+        100u32, 101u32, 109u32, 103u32, 111u32,
+        49u32, 115u32, 119u32, 116u32, 121u32, 47u32, 43u32,
+        30u32, 33u32, 39u32, 41u32, 42u32,
+    ]
+    for c in codes { if c == code { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ShortcutBinding {
+    pub key_code: u32
+    pub mods: u8
+}
+
+pub fn shortcut_binding_valid(b: ShortcutBinding) -> bool {
+    (b.mods & 0xf0u8) == 0u8 && (b.mods & (MOD_CTRL | MOD_CMD)) != 0u8 && shortcut_key_is_listed(b.key_code)
+}
+
+pub fn shortcut_binding_label(b: ShortcutBinding) -> str {
+    let s = ""
+    if (b.mods & MOD_CTRL) != 0u8 { s.push("⌃") }
+    if (b.mods & MOD_OPT) != 0u8 { s.push("⌥") }
+    if (b.mods & MOD_SHIFT) != 0u8 { s.push("⇧") }
+    if (b.mods & MOD_CMD) != 0u8 { s.push("⌘") }
+    s.push(shortcut_key_label(b.key_code))
+    s
+}
+
+pub fn recovery_binding() -> ShortcutBinding {
+    ShortcutBinding { key_code: 15u32, mods: DEFAULT_MODS }
+}
+
+pub fn default_shortcut_prefs() -> Vec<ShortcutBinding> {
+    let out: Vec<ShortcutBinding> = []
+    for i in 0..SHORTCUT_COUNT {
+        out.push(ShortcutBinding { key_code: shortcut_default_key(i), mods: DEFAULT_MODS })
+    }
+    out
+}
+
+/// Returns None on success or a user-facing validation error.
+pub fn shortcut_set_error(prefs: Vec<ShortcutBinding>, action_index: u64, binding: ShortcutBinding) -> Option<str> {
+    if action_index >= prefs.len() { return .Some("Choose a listed key and include Control or Command.") }
+    if !shortcut_binding_valid(binding) { return .Some("Choose a listed key and include Control or Command.") }
+    if action_index != 0u64 && binding == recovery_binding() { return .Some("⌃⌥⌘R is reserved for display recovery.") }
+    for i in 0..prefs.len() {
+        if i != action_index && prefs[i] == binding {
+            return .Some("This shortcut is already assigned to ${shortcut_action_title(i)}. Choose another combination.")
+        }
+    }
+    .None
+}
+
+pub fn shortcut_prefs_valid(prefs: Vec<ShortcutBinding>) -> bool {
+    if prefs.len() != SHORTCUT_COUNT { return false }
+    for i in 0..prefs.len() {
+        if !shortcut_binding_valid(prefs[i]) { return false }
+        if i != 0u64 && prefs[i] == recovery_binding() { return false }
+        for j in 0..prefs.len() {
+            if i != j && prefs[i] == prefs[j] { return false }
+        }
+    }
+    true
+}
+
+/// Returns updated preferences only when the edit is valid and duplicate-free.
+pub fn shortcut_assign(prefs: Vec<ShortcutBinding>, action_index: u64, binding: ShortcutBinding) -> Option<Vec<ShortcutBinding>> {
+    if shortcut_set_error(prefs, action_index, binding).is_some() { return .None }
+    let out = prefs.clone()
+    out[action_index] = binding
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Keep Displays Awake (non-persisted session)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct KeepAwakeState {
+    pub active: bool
+    pub minutes: u32
+    pub remaining_seconds: u32
+}
+
+pub fn new_keep_awake() -> KeepAwakeState {
+    KeepAwakeState { active: false, minutes: 0u32, remaining_seconds: 0u32 }
+}
+
+pub fn keep_awake_start(minutes: u32) -> Option<KeepAwakeState> {
+    if minutes != 15u32 && minutes != 30u32 && minutes != 60u32 { return .None }
+    .Some(KeepAwakeState { active: true, minutes, remaining_seconds: minutes * 60u32 })
+}
+
+pub fn keep_awake_tick(s: KeepAwakeState) -> KeepAwakeState {
+    if !s.active { return s }
+    if s.remaining_seconds <= 1u32 { return new_keep_awake() }
+    KeepAwakeState { remaining_seconds: s.remaining_seconds - 1u32, ..s }
+}
+
+pub fn keep_awake_label(s: KeepAwakeState) -> str {
+    let m = s.remaining_seconds / 60u32
+    let sec = s.remaining_seconds % 60u32
+    let ss = if sec < 10u32 { "0${sec}" } else { "${sec}" }
+    "${m}:${ss} remaining"
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+pub fn diagnostic_report(display_name: str, timing: DDCTiming, probe: Option<DDCProbe>, notes: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = ["Display Mini diagnostics", "Display: ${display_name}"]
+    lines.push("Read wait: ${ddc_delay_ms(timing)} ms (${ddc_timing_title(timing)})")
+    if probe is .Some(p) {
+        lines.push("DDC route: ${ddc_transport_title(p.transport)}")
+        lines.push("Matching services: ${p.service_count}")
+        lines.push("Brightness: ${ddc_status_title(p.brightness.status)} · ${p.brightness.attempts} attempts")
+        lines.push("Volume: ${ddc_status_title(p.volume.status)} · ${p.volume.attempts} attempts")
+    } else {
+        lines.push("DDC probe: not run")
+    }
+    for n in notes { lines.push(n.clone()) }
+    lines
+}

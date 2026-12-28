@@ -1,0 +1,17 @@
+Package {
+    name: "display_mini"
+    version: "0.4.0"
+    entry: "display_mini.app.main"
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["display_bridge_*"]
+        macos: Link {
+            c_sources: ["bridge.m"]
+            include_dirs: ["."]
+            c_flags: ["-std=c17", "-fobjc-arc"]
+            frameworks: ["AppKit", "Carbon", "CoreGraphics", "Foundation", "IOKit"]
+        }
+    }
+}
