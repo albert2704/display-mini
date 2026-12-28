@@ -1,0 +1,2175 @@
+/// Display Mini: pure Blood core + thin native AppKit menu-bar shell (NSStatusItem + NSPopover).
+namespace display_mini.app
+
+@derive(Eq, Show, std.Json)
+struct PersistedConfig {
+    schema: u64
+    presets: Vec<display_mini.core.DisplayPreset>
+    schedules: Vec<display_mini.core.PresetSchedule>
+    handled_ids: Vec<str>
+    handled_days: Vec<i64>
+    shortcuts: Vec<display_mini.core.ShortcutBinding>
+    shortcuts_enabled: bool
+    personalization: display_mini.core.DisplayPersonalization
+    link_selection: display_mini.core.BrightnessLinkSelection
+    linked_brightness_enabled: bool
+    slow_uuids: Vec<str>
+    software_uuids: Vec<str>
+    owned_displays: Vec<display_mini.core.OwnedDisplay>
+}
+
+fn default_config() -> PersistedConfig {
+    PersistedConfig {
+        schema: 1u64,
+        presets: [],
+        schedules: [],
+        handled_ids: [],
+        handled_days: [],
+        shortcuts: display_mini.core.default_shortcut_prefs(),
+        shortcuts_enabled: true,
+        personalization: display_mini.core.new_personalization(),
+        link_selection: display_mini.core.new_link_selection(),
+        linked_brightness_enabled: false,
+        slow_uuids: [],
+        software_uuids: [],
+        owned_displays: [],
+    }
+}
+
+fn normalize_config(raw: PersistedConfig) -> PersistedConfig {
+    let c = raw.clone()
+    c.schema = 1u64
+    if !display_mini.core.shortcut_prefs_valid(c.shortcuts) {
+        c.shortcuts = display_mini.core.default_shortcut_prefs()
+    }
+    if !display_mini.core.link_selection_valid(c.link_selection) {
+        c.link_selection = display_mini.core.new_link_selection()
+    }
+    if c.personalization.schema != 1u64 {
+        c.personalization = display_mini.core.new_personalization()
+    }
+    c.owned_displays = display_mini.core.owned_displays_clean(c.owned_displays)
+    c
+}
+
+@derive(Copy, Eq, Show)
+struct ModeRow {
+    id: i32
+    width: u64
+    height: u64
+    pixel_width: u64
+    pixel_height: u64
+    refresh_milli_hz: u64
+}
+
+@derive(Eq, Show)
+struct DisplayRow {
+    index: i32
+    display_id: i32
+    uuid: str
+    name: str
+    system_name: str
+    builtin: bool
+    online: bool
+    active: bool
+    brightness: f64
+    native_brightness: bool
+    software_fraction: f64
+    volume_supported: bool
+    volume: f64
+    contrast_supported: bool
+    contrast: f64
+    contrast_probe_ok: bool
+    input_probed: bool
+    input_current: i32
+    current_mode_id: i32
+    modes: Vec<ModeRow>
+    slow_timing: bool
+    force_software: bool
+    ddc_ok: bool
+    advanced_ok: bool
+    owned_disconnected: bool
+    ddc_transport: i32
+    ddc_services: i32
+    ddc_delay: i32
+    ddc_b_status: i32
+    ddc_b_attempts: i32
+    ddc_b_current: i32
+    ddc_b_max: i32
+    ddc_v_status: i32
+    ddc_v_attempts: i32
+    ddc_v_current: i32
+    ddc_v_max: i32
+    ddc_c_status: i32
+    ddc_c_current: i32
+    ddc_c_max: i32
+    ddc_i_status: i32
+    ddc_i_current: i32
+    last_ddc_check: str
+    error: str
+}
+
+@derive(Eq, Show)
+struct AppState {
+    tab: u64 = 0u64
+    displays: Vec<DisplayRow> = []
+    selected: u64 = 0u64
+    config: PersistedConfig
+    status: str = ""
+    resolution: display_mini.core.ResolutionPreview = display_mini.core.idle_resolution()
+    resolution_display: i32 = -1i32
+    resolution_uuid: str = ""
+    keep_awake: display_mini.core.KeepAwakeState = display_mini.core.new_keep_awake()
+    keep_awake_minutes: u32 = 30u32
+    dirty: bool = false
+    auto_recovery: display_mini.core.AutoRecoveryBudget = display_mini.core.new_auto_recovery_budget()
+    auto_recovery_target: i32 = 0i32
+    auto_recovery_next_at_ms: i64 = 0i64
+    auto_recovery_watchdog_at_ms: i64 = 0i64
+    display_change_generation: i64 = 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (JSON in ~/Library/Application Support/DisplayMini)
+// ---------------------------------------------------------------------------
+
+fn config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "${home}/Library/Application Support/DisplayMini/config.json"
+}
+
+fn config_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "${home}/Library/Application Support/DisplayMini"
+}
+
+fn load_config() -> PersistedConfig needs { std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists { return default_config() }
+    let text = std.sys.Fs.read_text(path) catch { _ => return default_config() }
+    let decoded = std.json.decode<PersistedConfig>(text) catch { _ => return default_config() }
+    normalize_config(decoded)
+}
+
+fn save_config(cfg: PersistedConfig) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let _ = std.sys.Fs.make_dir_all(config_dir()) catch { _ => () }
+    let text = std.json.encode(cfg)
+    std.sys.write_text(config_path(), text) catch { _ => return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Bridge helpers
+// ---------------------------------------------------------------------------
+
+fn bridge_uuid(index: i32) -> str needs { display_mini.bridge.MacBridge } {
+    let b: Vec<u8> = []
+    let n = display_mini.bridge.MacBridge.display_bridge_uuid_len(index)
+    if n <= 0 { return "" }
+    for off in 0..n {
+        let byte = display_mini.bridge.MacBridge.display_bridge_uuid_byte(index, off)
+        if byte >= 0 { b.push(byte.to_u8()) }
+    }
+    std.text.from_utf8(b) ?? ""
+}
+
+fn bridge_name(index: i32) -> str needs { display_mini.bridge.MacBridge } {
+    let b: Vec<u8> = []
+    let n = display_mini.bridge.MacBridge.display_bridge_name_len(index)
+    if n <= 0 { return "" }
+    for off in 0..n {
+        let byte = display_mini.bridge.MacBridge.display_bridge_name_byte(index, off)
+        if byte >= 0 { b.push(byte.to_u8()) }
+    }
+    std.text.from_utf8(b) ?? ""
+}
+
+fn bridge_owned_uuid(index: i32) -> str needs { display_mini.bridge.MacBridge } {
+    let b: Vec<u8> = []
+    let n = display_mini.bridge.MacBridge.display_bridge_owned_uuid_len(index)
+    if n <= 0 { return "" }
+    for off in 0..n {
+        let byte = display_mini.bridge.MacBridge.display_bridge_owned_uuid_byte(index, off)
+        if byte >= 0 { b.push(byte.to_u8()) }
+    }
+    std.text.from_utf8(b) ?? ""
+}
+
+fn clock_label() -> str needs { display_mini.bridge.MacBridge } {
+    let hh = display_mini.bridge.MacBridge.display_bridge_local_part(3).to_u64()
+    let mm = display_mini.bridge.MacBridge.display_bridge_local_part(4).to_u64()
+    let ss = display_mini.bridge.MacBridge.display_bridge_local_part(6).to_u64()
+    let h = if hh < 10u64 { "0${hh}" } else { "${hh}" }
+    let m = if mm < 10u64 { "0${mm}" } else { "${mm}" }
+    let s = if ss < 10u64 { "0${ss}" } else { "${ss}" }
+    "${h}:${m}:${s}"
+}
+
+fn owned_lookup(cfg: PersistedConfig, uuid: str, display_id: i32) -> Option<display_mini.core.OwnedDisplay> {
+    let found: Option<display_mini.core.OwnedDisplay> = .None
+    for d in cfg.owned_displays {
+        if display_mini.core.owned_display_matches(d, uuid, display_id) { found = .Some(d.clone()) }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Automatic recovery after the last external display is unplugged
+// ---------------------------------------------------------------------------
+
+fn recovery_log(message: str) needs { display_mini.bridge.MacBridge } {
+    display_mini.bridge.MacBridge.display_bridge_log_recovery(message)
+}
+
+fn recovery_lid_option() -> Option<bool> needs { display_mini.bridge.MacBridge } {
+    let lid = display_mini.bridge.MacBridge.display_bridge_lid_closed()
+    if lid == 1i32 { .Some(true) } else if lid == 0i32 { .Some(false) } else { .None }
+}
+
+fn recovery_states(s: AppState) -> Vec<display_mini.core.DisplayConnectionState> {
+    let states: Vec<display_mini.core.DisplayConnectionState> = []
+    for d in s.displays {
+        let uid = if d.display_id > 0i32 { d.display_id.to_u32() } else { 0u32 }
+        states.push(display_mini.core.DisplayConnectionState {
+            uuid: uid,
+            built_in: d.builtin,
+            online: d.online,
+            active: d.active,
+        })
+    }
+    states
+}
+
+fn recovery_target_is_online(s: AppState, target: i32) -> bool {
+    let live = false
+    for d in s.displays {
+        if d.display_id == target && d.online && d.active { live = true }
+    }
+    live
+}
+
+fn reset_auto_recovery(mut s: AppState) {
+    s.auto_recovery = display_mini.core.new_auto_recovery_budget()
+    s.auto_recovery_target = 0i32
+    s.auto_recovery_next_at_ms = 0i64
+    s.auto_recovery_watchdog_at_ms = 0i64
+}
+
+fn auto_recovery_result_label(rc: i32) -> str {
+    if rc == 0i32 { return "accepted-not-online" }
+    if rc > 0i32 { return "cg-error-${rc}" }
+    if rc <= -200i32 {
+        let code = -(rc + 200i32)
+        return "wake-error-${code}"
+    }
+    if rc == -3i32 { return "lid-closed" }
+    "bridge-error-${rc}"
+}
+
+fn evaluate_auto_recovery(mut s: AppState, now_ms: i64, reason: str) needs { display_mini.bridge.MacBridge } {
+    let states = recovery_states(s)
+    let candidates = display_mini.core.unplug_recovery_candidates(states, recovery_lid_option(), false, false)
+    if candidates.len() == 0u64 {
+        if s.auto_recovery.active {
+            let target = s.auto_recovery_target
+            if recovery_target_is_online(s, target) {
+                recovery_log("success reason=${reason} target=${target} online=true active=true")
+                s.status = "Restored built-in display after external display disconnect."
+            } else {
+                recovery_log("cancelled reason=${reason} external_online_or_lid_closed=true")
+            }
+            reset_auto_recovery(mut s)
+        }
+        return
+    }
+    let target = candidates[0].to_i32()
+    if !s.auto_recovery.active {
+        let owned = owned_lookup(s.config, "", target)
+        s.auto_recovery = display_mini.core.auto_recovery_begin_budget()
+        s.auto_recovery_target = target
+        s.auto_recovery_next_at_ms = now_ms
+        s.auto_recovery_watchdog_at_ms = 0i64
+        recovery_log("trigger reason=${reason} target=${target} lid_open=true external_online=0 owned=${owned.is_some()}")
+    } else if s.auto_recovery_target != target {
+        s.auto_recovery = display_mini.core.auto_recovery_begin_budget()
+        s.auto_recovery_target = target
+        s.auto_recovery_next_at_ms = now_ms
+        s.auto_recovery_watchdog_at_ms = 0i64
+        recovery_log("trigger reason=${reason} target=${target} retargeted=true lid_open=true external_online=0")
+    }
+}
+
+fn poll_auto_recovery(mut s: AppState) needs { display_mini.bridge.MacBridge } {
+    if !s.auto_recovery.active { return }
+    let now_ms = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+    if s.auto_recovery.exhausted {
+        if s.auto_recovery_watchdog_at_ms > 0i64 && now_ms >= s.auto_recovery_watchdog_at_ms {
+            refresh_displays(mut s)
+            let states = recovery_states(s)
+            let candidates = display_mini.core.unplug_recovery_candidates(states, recovery_lid_option(), false, false)
+            if candidates.len() == 0u64 {
+                evaluate_auto_recovery(mut s, now_ms, "slow-watchdog")
+                return
+            }
+            let target = candidates[0].to_i32()
+            s.auto_recovery = display_mini.core.auto_recovery_begin_budget()
+            s.auto_recovery_target = target
+            s.auto_recovery_next_at_ms = now_ms
+            s.auto_recovery_watchdog_at_ms = 0i64
+            recovery_log("slow-watchdog rearm target=${target}")
+        }
+        return
+    }
+    if now_ms < s.auto_recovery_next_at_ms { return }
+    let target = s.auto_recovery_target
+    let found = false
+    let target_builtin = true
+    for d in s.displays {
+        if d.display_id == target {
+            found = true
+            target_builtin = d.builtin
+        }
+    }
+    if !found || target <= 0i32 {
+        recovery_log("target-missing target=${target}; refreshing")
+        refresh_displays(mut s)
+        evaluate_auto_recovery(mut s, now_ms, "target-missing")
+        s.auto_recovery_next_at_ms = now_ms + 250i64
+        return
+    }
+    let recorded = display_mini.core.auto_recovery_record_attempt(s.auto_recovery)
+    if recorded is .None { return }
+    s.auto_recovery = recorded ?? display_mini.core.new_auto_recovery_budget()
+    let attempt = s.auto_recovery.attempts
+    let max = display_mini.core.AUTO_RECOVERY_MAX_ATTEMPTS
+    recovery_log("attempt ${attempt}/${max} target=${target} builtin=${target_builtin}")
+    let step_start = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+    let rc = display_mini.bridge.MacBridge.display_bridge_auto_recovery_step(target, if target_builtin { 1i32 } else { 0i32 })
+    let wake_rc = display_mini.bridge.MacBridge.display_bridge_auto_recovery_last_wake()
+    let cg_error = display_mini.bridge.MacBridge.display_bridge_auto_recovery_last_cg_error()
+    refresh_displays(mut s)
+    let target_online = false
+    let target_active = false
+    for d in s.displays {
+        if d.display_id == target {
+            target_online = d.online
+            target_active = d.active
+        }
+    }
+    let elapsed = display_mini.bridge.MacBridge.display_bridge_ui_time_ms() - step_start
+    if target_online && target_active {
+        recovery_log("success attempt=${attempt}/${max} target=${target} bridge_rc=${rc} wake_rc=${wake_rc} cg_error=${cg_error} elapsed_ms=${elapsed}")
+        reset_auto_recovery(mut s)
+        s.status = "Restored built-in display after external display disconnect."
+        return
+    }
+    let label = auto_recovery_result_label(rc)
+    recovery_log("attempt ${attempt}/${max} failed result=${label} bridge_rc=${rc} wake_rc=${wake_rc} cg_error=${cg_error} online=${target_online} active=${target_active} elapsed_ms=${elapsed}")
+    let after_ms = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+    if s.auto_recovery.exhausted {
+        s.auto_recovery_watchdog_at_ms = after_ms + 10000i64
+        recovery_log("exhausted attempts=${attempt} target=${target}; slow-watchdog rearm in 10000ms")
+    } else {
+        let delay = display_mini.core.auto_recovery_delay_ms(s.auto_recovery) ?? 250u64
+        s.auto_recovery_next_at_ms = after_ms + delay.to_i64()
+        let next_attempt = attempt + 1u64
+        recovery_log("retry scheduled delay_ms=${delay} next_attempt=${next_attempt}/${max}")
+    }
+}
+
+fn placeholder_builtin_uuid() -> str {
+    "00000000-0000-0000-0000-0000000000b1"
+}
+
+fn load_display(index: i32, cfg: PersistedConfig) -> DisplayRow needs { display_mini.bridge.MacBridge } {
+    let did = display_mini.bridge.MacBridge.display_bridge_display_id(index)
+    let builtin = display_mini.bridge.MacBridge.display_bridge_is_builtin(index) == 1i32
+    let online = display_mini.bridge.MacBridge.display_bridge_is_online(index) == 1i32
+    let active = display_mini.bridge.MacBridge.display_bridge_is_active(index) == 1i32
+    let mut_uuid = bridge_uuid(index)
+    let owned_match = owned_lookup(cfg, mut_uuid, did)
+    if mut_uuid.is_empty() {
+        if owned_match is .Some(e) { mut_uuid = e.uuid.clone() }
+        else if builtin { mut_uuid = placeholder_builtin_uuid() }
+        else { mut_uuid = "display-${did}" }
+    }
+    let uuid = mut_uuid.clone()
+    let system_name = bridge_name(index)
+    let mut_name = display_mini.core.personalization_entry(cfg.personalization, uuid).name ?? ""
+    if mut_name.is_empty() {
+        if owned_match is .Some(e) { if !e.name.is_empty() { mut_name = e.name.clone() } }
+    }
+    if mut_name.is_empty() { mut_name = system_name.clone() }
+    let name = mut_name.clone()
+    let modes: Vec<ModeRow> = []
+    let count = display_mini.bridge.MacBridge.display_bridge_mode_count(index)
+    for m in 0..count {
+        let row = ModeRow {
+            id: display_mini.bridge.MacBridge.display_bridge_mode_id(index, m),
+            width: display_mini.bridge.MacBridge.display_bridge_mode_width(index, m).to_u64(),
+            height: display_mini.bridge.MacBridge.display_bridge_mode_height(index, m).to_u64(),
+            pixel_width: display_mini.bridge.MacBridge.display_bridge_mode_pixel_width(index, m).to_u64(),
+            pixel_height: display_mini.bridge.MacBridge.display_bridge_mode_pixel_height(index, m).to_u64(),
+            refresh_milli_hz: display_mini.bridge.MacBridge.display_bridge_mode_refresh_milli(index, m).to_u64(),
+        }
+        let dup = false
+        for existing in modes {
+            if existing.width == row.width && existing.height == row.height
+                && existing.pixel_width == row.pixel_width && existing.pixel_height == row.pixel_height
+                && existing.refresh_milli_hz == row.refresh_milli_hz {
+                dup = true
+            }
+        }
+        if !dup { modes.push(row) }
+    }
+    let current_mode_id = display_mini.bridge.MacBridge.display_bridge_current_mode_id(index)
+    let cur_present = false
+    for existing in modes { if existing.id == current_mode_id { cur_present = true } }
+    if !cur_present {
+        let cw = display_mini.bridge.MacBridge.display_bridge_current_width(index).to_u64()
+        let ch = display_mini.bridge.MacBridge.display_bridge_current_height(index).to_u64()
+        if cw > 0u64 && ch > 0u64 {
+            modes.push(ModeRow {
+                id: current_mode_id,
+                width: cw,
+                height: ch,
+                pixel_width: display_mini.bridge.MacBridge.display_bridge_current_pixel_width(index).to_u64(),
+                pixel_height: display_mini.bridge.MacBridge.display_bridge_current_pixel_height(index).to_u64(),
+                refresh_milli_hz: display_mini.bridge.MacBridge.display_bridge_current_refresh_milli(index).to_u64(),
+            })
+        }
+    }
+    let slow: i32 = if cfg.slow_uuids.contains(uuid) { 1i32 } else { 0i32 }
+    let soft: i32 = if cfg.software_uuids.contains(uuid) { 1i32 } else { 0i32 }
+    let _ = display_mini.bridge.MacBridge.display_bridge_set_timing_slow(index, slow)
+    let _ = display_mini.bridge.MacBridge.display_bridge_set_force_software(index, soft)
+    let ddc_ok = display_mini.bridge.MacBridge.display_bridge_ddc_probe_ok(index) == 1i32
+    let advanced_ok = display_mini.bridge.MacBridge.display_bridge_ddc_advanced_ok(index) == 1i32
+    let last_check = if ddc_ok || advanced_ok { clock_label() } else { "" }
+    DisplayRow {
+        index,
+        display_id: did,
+        uuid: uuid.clone(),
+        name,
+        system_name,
+        builtin,
+        online,
+        active,
+        brightness: display_mini.bridge.MacBridge.display_bridge_brightness(index),
+        native_brightness: display_mini.bridge.MacBridge.display_bridge_native_brightness_supported(index) == 1i32,
+        software_fraction: display_mini.bridge.MacBridge.display_bridge_software_fraction(index),
+        volume_supported: display_mini.bridge.MacBridge.display_bridge_volume_supported(index) == 1i32,
+        volume: display_mini.bridge.MacBridge.display_bridge_volume(index),
+        contrast_supported: display_mini.bridge.MacBridge.display_bridge_contrast_supported(index) == 1i32,
+        contrast: display_mini.bridge.MacBridge.display_bridge_contrast(index),
+        contrast_probe_ok: advanced_ok && display_mini.bridge.MacBridge.display_bridge_ddc_contrast_status(index) == 0i32,
+        input_probed: advanced_ok,
+        input_current: display_mini.bridge.MacBridge.display_bridge_ddc_input_current(index),
+        current_mode_id,
+        modes,
+        slow_timing: slow == 1i32,
+        force_software: soft == 1i32,
+        ddc_ok,
+        advanced_ok,
+        owned_disconnected: !online || display_mini.bridge.MacBridge.display_bridge_owned_is_disconnected(index) == 1i32,
+        ddc_transport: display_mini.bridge.MacBridge.display_bridge_ddc_transport(index),
+        ddc_services: display_mini.bridge.MacBridge.display_bridge_ddc_service_count(index),
+        ddc_delay: display_mini.bridge.MacBridge.display_bridge_ddc_delay_ms(index),
+        ddc_b_status: display_mini.bridge.MacBridge.display_bridge_ddc_brightness_status(index),
+        ddc_b_attempts: display_mini.bridge.MacBridge.display_bridge_ddc_brightness_attempts(index),
+        ddc_b_current: display_mini.bridge.MacBridge.display_bridge_ddc_brightness_current(index),
+        ddc_b_max: display_mini.bridge.MacBridge.display_bridge_ddc_brightness_max(index),
+        ddc_v_status: display_mini.bridge.MacBridge.display_bridge_ddc_volume_status(index),
+        ddc_v_attempts: display_mini.bridge.MacBridge.display_bridge_ddc_volume_attempts(index),
+        ddc_v_current: display_mini.bridge.MacBridge.display_bridge_ddc_volume_current(index),
+        ddc_v_max: display_mini.bridge.MacBridge.display_bridge_ddc_volume_max(index),
+        ddc_c_status: display_mini.bridge.MacBridge.display_bridge_ddc_contrast_status(index),
+        ddc_c_current: display_mini.bridge.MacBridge.display_bridge_ddc_contrast_current(index),
+        ddc_c_max: display_mini.bridge.MacBridge.display_bridge_ddc_contrast_max(index),
+        ddc_i_status: display_mini.bridge.MacBridge.display_bridge_ddc_input_status(index),
+        ddc_i_current: display_mini.bridge.MacBridge.display_bridge_ddc_input_current(index),
+        last_ddc_check: last_check,
+        error: "",
+    }
+}
+
+fn offline_row_from_owned(entry: display_mini.core.OwnedDisplay, cfg: PersistedConfig, bridge_index: i32, owned_uuid: str) -> DisplayRow {
+    let uuid = if entry.uuid.is_empty() { owned_uuid } else { entry.uuid.clone() }
+    let sys_name = if entry.name.is_empty() { "Display" } else { entry.name.clone() }
+    let name = display_mini.core.personalization_entry(cfg.personalization, uuid).name ?? ""
+    if name.is_empty() { name = sys_name.clone() }
+    let system_name = sys_name.clone()
+    DisplayRow {
+        index: bridge_index,
+        display_id: entry.display_id,
+        uuid,
+        name,
+        system_name,
+        builtin: entry.builtin,
+        online: false,
+        active: false,
+        brightness: 0.0,
+        native_brightness: false,
+        software_fraction: 1.0,
+        volume_supported: false,
+        volume: 0.0,
+        contrast_supported: false,
+        contrast: 0.0,
+        contrast_probe_ok: false,
+        input_probed: false,
+        input_current: -1i32,
+        current_mode_id: 0i32,
+        modes: [],
+        slow_timing: false,
+        force_software: false,
+        ddc_ok: false,
+        advanced_ok: false,
+        owned_disconnected: true,
+        ddc_transport: 0i32,
+        ddc_services: 0i32,
+        ddc_delay: 0i32,
+        ddc_b_status: 0i32,
+        ddc_b_attempts: 0i32,
+        ddc_b_current: -1i32,
+        ddc_b_max: -1i32,
+        ddc_v_status: 0i32,
+        ddc_v_attempts: 0i32,
+        ddc_v_current: -1i32,
+        ddc_v_max: -1i32,
+        ddc_c_status: 0i32,
+        ddc_c_current: -1i32,
+        ddc_c_max: -1i32,
+        ddc_i_status: 0i32,
+        ddc_i_current: -1i32,
+        last_ddc_check: "",
+        error: "",
+    }
+}
+
+fn offline_builtin_row(did: i32, cfg: PersistedConfig, bridge_index: i32) -> DisplayRow {
+    let uuid = placeholder_builtin_uuid()
+    let name = display_mini.core.personalization_entry(cfg.personalization, uuid).name ?? ""
+    if name.is_empty() { name = "Built-in Display" }
+    let entry = display_mini.core.OwnedDisplay { uuid, display_id: did, name: name.clone(), builtin: true }
+    offline_row_from_owned(entry, cfg, bridge_index, placeholder_builtin_uuid())
+}
+
+fn refresh_displays(mut s: AppState) needs { display_mini.bridge.MacBridge } {
+    let previous_uuid = if s.selected < s.displays.len() { s.displays[s.selected].uuid.clone() } else { "" }
+    let _ = display_mini.bridge.MacBridge.display_bridge_refresh()
+    let count = display_mini.bridge.MacBridge.display_bridge_display_count()
+    let all_rows: Vec<DisplayRow> = []
+    for i in 0..count { all_rows.push(load_display(i, s.config)) }
+    let lid = display_mini.bridge.MacBridge.display_bridge_lid_closed()
+    let lid_opt: Option<bool> = if lid == 1i32 { .Some(true) } else if lid == 0i32 { .Some(false) } else { .None }
+    let rows: Vec<DisplayRow> = []
+    for r in all_rows {
+        let owned = display_mini.core.owned_displays_has(s.config.owned_displays, r.uuid, r.display_id)
+        if r.online {
+            rows.push(r.clone())
+        } else if r.builtin {
+            if display_mini.core.offline_builtin_visible(lid_opt, owned) { rows.push(r.clone()) }
+        } else if owned {
+            rows.push(r.clone())
+        }
+    }
+    // Merge persisted owned displays that the OS no longer lists at all.
+    for e in s.config.owned_displays {
+        let present = false
+        for r in rows {
+            if r.uuid == e.uuid || (e.display_id > 0i32 && r.display_id == e.display_id) { present = true }
+        }
+        if !present {
+            let synthetic_index = -1i32 - rows.len().to_i32()
+            let fallback = if e.uuid.is_empty() { "display-${e.display_id}" } else { e.uuid.clone() }
+            rows.push(offline_row_from_owned(e, s.config, synthetic_index, fallback))
+        }
+    }
+    // Cold-start detection: lid open, built-in panel offline and not yet in the bridge list.
+    let has_builtin = false
+    for r in rows { if r.builtin { has_builtin = true } }
+    if !has_builtin && lid == 0i32 {
+        let offline_id = display_mini.bridge.MacBridge.display_bridge_offline_builtin_id()
+        if offline_id > 0i32 {
+            let synthetic_index = -1i32 - rows.len().to_i32()
+            rows.push(offline_builtin_row(offline_id, s.config, synthetic_index))
+        }
+    }
+    // Drop ownership for displays that are back online.
+    let kept_owned: Vec<display_mini.core.OwnedDisplay> = []
+    for e in s.config.owned_displays {
+        let online = false
+        for r in rows {
+            if (r.uuid == e.uuid || (e.display_id > 0i32 && r.display_id == e.display_id)) && r.online { online = true }
+        }
+        if !online { kept_owned.push(e.clone()) }
+    }
+    if kept_owned.len() != s.config.owned_displays.len() {
+        s.config.owned_displays = kept_owned
+        s.dirty = true
+    }
+    s.displays = rows
+    s.selected = 0u64
+    for i in 0..s.displays.len() {
+        if s.displays[i].uuid == previous_uuid { s.selected = i }
+    }
+    if s.displays.len() == 0u64 { s.selected = 0u64 }
+}
+
+fn display_at(s: AppState, i: u64) -> Option<DisplayRow> {
+    if i < s.displays.len() { .Some(s.displays[i].clone()) } else { .None }
+}
+
+fn refresh_bridge_row(mut s: AppState, bridge_index: i32) needs { display_mini.bridge.MacBridge } {
+    for i in 0..s.displays.len() {
+        if s.displays[i].index == bridge_index {
+            s.displays[i].brightness = display_mini.bridge.MacBridge.display_bridge_brightness(bridge_index)
+            s.displays[i].software_fraction = display_mini.bridge.MacBridge.display_bridge_software_fraction(bridge_index)
+            s.displays[i].volume_supported = display_mini.bridge.MacBridge.display_bridge_volume_supported(bridge_index) == 1i32
+            s.displays[i].volume = display_mini.bridge.MacBridge.display_bridge_volume(bridge_index)
+            s.displays[i].contrast_supported = display_mini.bridge.MacBridge.display_bridge_contrast_supported(bridge_index) == 1i32
+            s.displays[i].contrast = display_mini.bridge.MacBridge.display_bridge_contrast(bridge_index)
+            s.displays[i].ddc_ok = display_mini.bridge.MacBridge.display_bridge_ddc_probe_ok(bridge_index) == 1i32
+            s.displays[i].advanced_ok = display_mini.bridge.MacBridge.display_bridge_ddc_advanced_ok(bridge_index) == 1i32
+            s.displays[i].contrast_probe_ok = display_mini.bridge.MacBridge.display_bridge_ddc_contrast_status(bridge_index) == 0i32
+            s.displays[i].input_probed = true
+            s.displays[i].input_current = display_mini.bridge.MacBridge.display_bridge_ddc_input_current(bridge_index)
+            s.displays[i].owned_disconnected = display_mini.bridge.MacBridge.display_bridge_owned_is_disconnected(bridge_index) == 1i32
+            s.displays[i].ddc_transport = display_mini.bridge.MacBridge.display_bridge_ddc_transport(bridge_index)
+            s.displays[i].ddc_services = display_mini.bridge.MacBridge.display_bridge_ddc_service_count(bridge_index)
+            s.displays[i].ddc_delay = display_mini.bridge.MacBridge.display_bridge_ddc_delay_ms(bridge_index)
+            s.displays[i].ddc_b_status = display_mini.bridge.MacBridge.display_bridge_ddc_brightness_status(bridge_index)
+            s.displays[i].ddc_b_attempts = display_mini.bridge.MacBridge.display_bridge_ddc_brightness_attempts(bridge_index)
+            s.displays[i].ddc_b_current = display_mini.bridge.MacBridge.display_bridge_ddc_brightness_current(bridge_index)
+            s.displays[i].ddc_b_max = display_mini.bridge.MacBridge.display_bridge_ddc_brightness_max(bridge_index)
+            s.displays[i].ddc_v_status = display_mini.bridge.MacBridge.display_bridge_ddc_volume_status(bridge_index)
+            s.displays[i].ddc_v_attempts = display_mini.bridge.MacBridge.display_bridge_ddc_volume_attempts(bridge_index)
+            s.displays[i].ddc_v_current = display_mini.bridge.MacBridge.display_bridge_ddc_volume_current(bridge_index)
+            s.displays[i].ddc_v_max = display_mini.bridge.MacBridge.display_bridge_ddc_volume_max(bridge_index)
+            s.displays[i].ddc_c_status = display_mini.bridge.MacBridge.display_bridge_ddc_contrast_status(bridge_index)
+            s.displays[i].ddc_c_current = display_mini.bridge.MacBridge.display_bridge_ddc_contrast_current(bridge_index)
+            s.displays[i].ddc_c_max = display_mini.bridge.MacBridge.display_bridge_ddc_contrast_max(bridge_index)
+            s.displays[i].ddc_i_status = display_mini.bridge.MacBridge.display_bridge_ddc_input_status(bridge_index)
+            s.displays[i].ddc_i_current = display_mini.bridge.MacBridge.display_bridge_ddc_input_current(bridge_index)
+            if s.displays[i].ddc_ok || s.displays[i].advanced_ok {
+                s.displays[i].last_ddc_check = clock_label()
+            }
+        }
+    }
+}
+
+fn apply_brightness_to(mut s: AppState, bridge_index: i32, value: f64) needs { display_mini.bridge.MacBridge } {
+    let rc = display_mini.bridge.MacBridge.display_bridge_set_brightness(bridge_index, value)
+    if rc == 0 {
+        for i in 0..s.displays.len() {
+            if s.displays[i].index == bridge_index {
+                s.displays[i].brightness = display_mini.core.clamp01(value)
+                s.displays[i].software_fraction = display_mini.bridge.MacBridge.display_bridge_software_fraction(bridge_index)
+            }
+        }
+    }
+}
+
+fn set_brightness_at(mut s: AppState, idx: u64, value: f32) needs { display_mini.bridge.MacBridge } {
+    if idx >= s.displays.len() { return }
+    let v = display_mini.core.clamp01(value.to_f64())
+    let bi = s.displays[idx].index
+    apply_brightness_to(mut s, bi, v)
+    if s.config.linked_brightness_enabled {
+        for i in 0..s.displays.len() {
+            let uuid = s.displays[i].uuid.clone()
+            let other = s.displays[i].index
+            if i != idx && s.displays[i].online && display_mini.core.link_selection_includes(s.config.link_selection, uuid) {
+                apply_brightness_to(mut s, other, v)
+            }
+        }
+    }
+    if !s.resolution.active {
+        s.status = "Brightness ${(v * 100.0).to_u64()}%"
+    }
+}
+
+fn set_volume_at(mut s: AppState, idx: u64, value: f32) needs { display_mini.bridge.MacBridge } {
+    if idx >= s.displays.len() { return }
+    let bi = s.displays[idx].index
+    let v = display_mini.core.clamp01(value.to_f64())
+    let rc = display_mini.bridge.MacBridge.display_bridge_set_volume(bi, v)
+    if rc == 0 {
+        refresh_bridge_row(mut s, bi)
+        s.status = "Volume ${(v * 100.0).to_u64()}%"
+    } else {
+        s.status = "Monitor volume is unavailable. Run Detect DDC controls and check DDC/CI."
+    }
+}
+
+fn set_contrast_at(mut s: AppState, idx: u64, value: f32) needs { display_mini.bridge.MacBridge } {
+    if idx >= s.displays.len() { return }
+    let bi = s.displays[idx].index
+    let v = display_mini.core.clamp01(value.to_f64())
+    let rc = display_mini.bridge.MacBridge.display_bridge_set_contrast(bi, v)
+    if rc == 0 {
+        refresh_bridge_row(mut s, bi)
+        s.status = "Contrast ${(v * 100.0).to_u64()}%"
+    } else {
+        s.status = "Monitor contrast is unavailable. Run Detect DDC controls and check DDC/CI."
+    }
+}
+
+fn restore_owned(mut s: AppState) needs { display_mini.bridge.MacBridge } {
+    let restored: i32 = 0i32
+    for i in 0..s.displays.len() {
+        let d = s.displays[i].clone()
+        if !d.online {
+            let rc = if d.builtin {
+                display_mini.bridge.MacBridge.display_bridge_enable_display_waking(d.display_id, 1i32)
+            } else {
+                display_mini.bridge.MacBridge.display_bridge_set_enabled_by_id(d.display_id, 1i32)
+            }
+            if rc == 0i32 { restored += 1i32 }
+        }
+    }
+    let legacy = display_mini.bridge.MacBridge.display_bridge_restore_owned()
+    if legacy > restored { restored = legacy }
+    refresh_displays(mut s)
+    if restored > 0i32 { s.status = "Restored ${restored} display connection(s)." }
+    else { s.status = "No disconnected displays needed restoring." }
+}
+
+fn apply_preset(mut s: AppState, preset: display_mini.core.DisplayPreset) needs { display_mini.bridge.MacBridge } {
+    let applied: u64 = 0u64
+    for pd in preset.displays {
+        for i in 0..s.displays.len() {
+            if s.displays[i].online && s.displays[i].uuid == pd.uuid {
+                let bi = s.displays[i].index
+                if display_mini.bridge.MacBridge.display_bridge_set_brightness(bi, pd.brightness) == 0 {
+                    s.displays[i].brightness = display_mini.core.clamp01(pd.brightness)
+                    s.displays[i].software_fraction = display_mini.bridge.MacBridge.display_bridge_software_fraction(bi)
+                }
+                if pd.volume is .Some(v) && s.displays[i].volume_supported {
+                    let rc = display_mini.bridge.MacBridge.display_bridge_set_volume(bi, v)
+                    if rc == 0 {
+                        s.displays[i].volume = display_mini.core.clamp01(v)
+                    }
+                }
+                applied += 1u64
+            }
+        }
+    }
+    if applied > 0u64 {
+        s.status = "Applied preset “${preset.name}” on ${applied} display(s)."
+    } else {
+        s.status = "No connected displays matched preset “${preset.name}”."
+    }
+}
+
+fn register_shortcuts(cfg: PersistedConfig) -> i32 needs { display_mini.bridge.MacBridge } {
+    let _ = display_mini.bridge.MacBridge.display_bridge_shortcut_reset()
+    let failures: i32 = 0i32
+    for i in 0..cfg.shortcuts.len() {
+        let b = cfg.shortcuts[i]
+        let allow = cfg.shortcuts_enabled || i == 0u64
+        if allow {
+            let rc = display_mini.bridge.MacBridge.display_bridge_shortcut_register((i + 1u64).to_i32(), b.key_code.to_i32(), b.mods.to_i32())
+            if rc != 0i32 { failures += 1i32 }
+        }
+    }
+    failures
+}
+
+fn perform_shortcut(mut s: AppState, action_id: i32) needs { display_mini.bridge.MacBridge } {
+    let action = (action_id - 1i32).to_u64()
+    let sel = s.selected
+    match action {
+        0u64 => restore_owned(mut s),
+        1u64 => {
+            let cur = if sel < s.displays.len() { s.displays[sel].brightness } else { 0.5 }
+            set_brightness_at(mut s, sel, (display_mini.core.clamp01(cur + 0.05)).to_f32())
+        },
+        2u64 => {
+            let cur = if sel < s.displays.len() { s.displays[sel].brightness } else { 0.5 }
+            set_brightness_at(mut s, sel, (display_mini.core.clamp01(cur - 0.05)).to_f32())
+        },
+        3u64 => {
+            let cur = if sel < s.displays.len() { s.displays[sel].volume } else { 0.5 }
+            set_volume_at(mut s, sel, (display_mini.core.clamp01(cur - 0.05)).to_f32())
+        },
+        4u64 => {
+            let cur = if sel < s.displays.len() { s.displays[sel].volume } else { 0.5 }
+            set_volume_at(mut s, sel, (display_mini.core.clamp01(cur + 0.05)).to_f32())
+        },
+        5u64 => {
+            if sel < s.displays.len() {
+                let bi = s.displays[sel].index
+                let rc = display_mini.bridge.MacBridge.display_bridge_toggle_mute(bi)
+                if rc == 0 {
+                    refresh_bridge_row(mut s, bi)
+                    s.status = "Toggled monitor mute."
+                } else {
+                    s.status = "Mute unavailable for this display."
+                }
+            }
+        },
+        _ => {
+            let pi = action - 6u64
+            if pi < s.config.presets.len() {
+                let preset = s.config.presets[pi].clone()
+                apply_preset(mut s, preset)
+            }
+        },
+    }
+}
+
+fn evaluate_schedules(mut s: AppState) needs { display_mini.bridge.MacBridge } {
+    let hour = display_mini.bridge.MacBridge.display_bridge_local_part(3).to_u64()
+    let minute = display_mini.bridge.MacBridge.display_bridge_local_part(4).to_u64()
+    let weekday = display_mini.bridge.MacBridge.display_bridge_local_part(5).to_u8()
+    let day = display_mini.bridge.MacBridge.display_bridge_day_index()
+    let occurrences = display_mini.core.ScheduleOccurrences {
+        schema: 1u64,
+        handled_ids: s.config.handled_ids.clone(),
+        handled_days: s.config.handled_days.clone(),
+    }
+    let next_occ = occurrences.clone()
+    for rule in s.config.schedules {
+        if display_mini.core.schedule_matches_minute(rule, weekday, hour, minute)
+            && !display_mini.core.occurrences_has_handled(occurrences, rule.id, day) {
+            next_occ = display_mini.core.occurrences_consume(next_occ, rule.id, day)
+            let preset_idx: Option<u64> = .None
+            for i in 0..s.config.presets.len() {
+                if s.config.presets[i].id == rule.preset_id { preset_idx = .Some(i) }
+            }
+            if preset_idx is .Some(pi) {
+                let preset = s.config.presets[pi].clone()
+                apply_preset(mut s, preset)
+                s.config.handled_ids = next_occ.handled_ids.clone()
+                s.config.handled_days = next_occ.handled_days.clone()
+                s.dirty = true
+            }
+        }
+    }
+}
+
+fn tick_state(mut s: AppState) needs { display_mini.bridge.MacBridge } {
+    if s.resolution.active {
+        let old = s.resolution
+        let next = display_mini.core.tick_resolution_preview(old)
+        s.resolution = next
+        if !next.active {
+            let rc = display_mini.bridge.MacBridge.display_bridge_set_mode(s.resolution_display, old.original_mode, 0)
+            s.resolution_display = -1i32
+            s.resolution_uuid = ""
+            refresh_displays(mut s)
+            s.status = if rc == 0 { "Resolution reverted after 15 seconds." } else { "Resolution timer expired, but the original mode could not be restored." }
+        }
+    }
+    if s.keep_awake.active {
+        let next = display_mini.core.keep_awake_tick(s.keep_awake)
+        let was = s.keep_awake.active
+        s.keep_awake = next
+        if was && !next.active {
+            let _ = display_mini.bridge.MacBridge.display_bridge_keep_awake_stop()
+            s.status = "Keep Displays Awake ended."
+        }
+    }
+    let hot = display_mini.bridge.MacBridge.display_bridge_shortcut_poll()
+    if hot >= 1i32 && hot <= 9i32 { perform_shortcut(mut s, hot) }
+    evaluate_schedules(mut s)
+}
+
+fn find_mode(m: DisplayRow, id: i32) -> Option<ModeRow> {
+    for mode in m.modes { if mode.id == id { return .Some(mode) } }
+    .None
+}
+
+fn mode_favorite(m: ModeRow) -> display_mini.core.FavoriteResolution {
+    display_mini.core.FavoriteResolution {
+        width: m.width, height: m.height,
+        pixel_width: m.pixel_width, pixel_height: m.pixel_height,
+        refresh_milli_hz: m.refresh_milli_hz,
+    }
+}
+
+fn current_mode_of(d: DisplayRow) -> Option<ModeRow> {
+    find_mode(d, d.current_mode_id)
+}
+
+fn same_size(a: ModeRow, b: ModeRow) -> bool {
+    a.width == b.width && a.height == b.height && a.pixel_width == b.pixel_width && a.pixel_height == b.pixel_height
+}
+
+fn same_refresh(a: ModeRow, b: ModeRow) -> bool {
+    same_size(a, b) && a.refresh_milli_hz == b.refresh_milli_hz
+}
+
+// ---------------------------------------------------------------------------
+// Update (all business logic stays in Blood)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+enum Msg {
+    Tab(u64)
+    BrightnessAt { idx: u64, value: f32 }
+    VolumeAt { idx: u64, value: f32 }
+    ContrastAt { idx: u64, value: f32 }
+    MuteAt(u64)
+    ToggleForceSoftwareAt(u64)
+    ToggleSlowTimingAt(u64)
+    ToggleFavoriteAt(u64)
+    SetFavoriteAt { idx: u64, mode: u64, enabled: bool }
+    RemoveSavedFavorite { idx: u64, fav: u64 }
+    ToggleConnectedAt(u64)
+    RestoreDisplays
+    DetectDDCAt(u64)
+    DetectAdvancedAt(u64)
+    SwitchInputAt { idx: u64, input: u64 }
+    ApplyModeAt { idx: u64, mode: u64 }
+    ApplySizeAt { idx: u64, size: u64 }
+    KeepResolution
+    RevertResolution
+    Refresh
+    SavePreset { name: str }
+    DeletePreset(u64)
+    ApplyPreset(u64)
+    RenamePreset { idx: u64, name: str }
+    ToggleLinkedBrightness
+    LinkMode(u64)
+    ToggleLinkMember(u64)
+    SaveScheduleEdit { idx: i64, hour: u64, minute: u64, recurrence: u64, preset_idx: u64 }
+    ToggleSchedule(u64)
+    DeleteSchedule(u64)
+    ToggleShortcuts
+    SaveShortcut { action: u64, key_code: u32, mods: u8 }
+    ResetShortcuts
+    RenameDisplay { idx: u64, name: str }
+    KeepAwake(u32)
+    KeepAwakeStop
+    DismissMessage
+    Tick
+}
+
+fn select_display(mut s: AppState, idx: u64) {
+    if idx < s.displays.len() { s.selected = idx }
+}
+
+fn toggle_favorite_at(mut s: AppState, idx: u64) {
+    let .Some(d) = display_at(s, idx) else { return }
+    let .Some(mm) = current_mode_of(d) else { return }
+    let fav = mode_favorite(mm)
+    let entry = display_mini.core.personalization_entry(s.config.personalization, d.uuid)
+    let has = entry.favorites.contains(fav)
+    let next = display_mini.core.personalization_set_favorite(s.config.personalization, d.uuid, fav, !has)
+    if next is .Some(p) {
+        s.config.personalization = p
+        s.dirty = true
+        s.status = if has { "Removed favorite resolution." } else { "Saved favorite resolution." }
+    }
+}
+
+fn set_favorite_at(mut s: AppState, idx: u64, mode_idx: u64, enabled: bool) {
+    let .Some(d) = display_at(s, idx) else { return }
+    if mode_idx >= d.modes.len() { return }
+    let fav = mode_favorite(d.modes[mode_idx])
+    let next = display_mini.core.personalization_set_favorite(s.config.personalization, d.uuid, fav, enabled)
+    if next is .Some(p) {
+        s.config.personalization = p
+        s.dirty = true
+        s.status = if enabled { "Saved favorite resolution." } else { "Removed favorite resolution." }
+    } else {
+        s.status = "Could not update favorite resolutions (limit reached)."
+    }
+}
+
+fn pick_mode_for_size(d: DisplayRow, size_idx: u64) -> Option<u64> {
+    let .Some(cur) = current_mode_of(d) else {
+        if size_idx < d.modes.len() { return .Some(size_idx) }
+        return .None
+    }
+    let seen_sizes: Vec<u64> = []
+    let cur_size_group: Vec<u64> = []
+    for i in 0..d.modes.len() {
+        let m = d.modes[i]
+        if same_size(m, cur) {
+            cur_size_group.push(i)
+        }
+    }
+    for i in 0..d.modes.len() {
+        let m = d.modes[i]
+        let already = false
+        for s_ix in seen_sizes {
+            if same_size(d.modes[s_ix], m) { already = true }
+        }
+        if already { continue }
+        seen_sizes.push(i)
+        if seen_sizes.len() - 1u64 == size_idx {
+            for cand in cur_size_group {
+                if same_size(d.modes[cand], m) { return .Some(cand) }
+            }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn update(mut s: AppState, msg: Msg) needs { display_mini.bridge.MacBridge } {
+    match msg {
+        Msg.Tab(i) => s.tab = i,
+        Msg.BrightnessAt { idx, value } => set_brightness_at(mut s, idx, value),
+        Msg.VolumeAt { idx, value } => set_volume_at(mut s, idx, value),
+        Msg.ContrastAt { idx, value } => set_contrast_at(mut s, idx, value),
+        Msg.MuteAt(idx) => {
+            let .Some(d) = display_at(s, idx) else { return }
+            if display_mini.bridge.MacBridge.display_bridge_toggle_mute(d.index) == 0 {
+                refresh_bridge_row(mut s, d.index)
+                s.status = "Toggled monitor mute."
+            } else { s.status = "Mute unavailable for this display." }
+        },
+        Msg.ToggleForceSoftwareAt(idx) => {
+            let .Some(d) = display_at(s, idx) else { return }
+            let bi = d.index
+            let next = !d.force_software
+            let _ = display_mini.bridge.MacBridge.display_bridge_set_force_software(bi, if next { 1i32 } else { 0i32 })
+            for i in 0..s.displays.len() {
+                if s.displays[i].uuid == d.uuid {
+                    s.displays[i].force_software = next
+                    if next {
+                        if !s.config.software_uuids.contains(d.uuid) {
+                            s.config.software_uuids.push(d.uuid.clone())
+                        }
+                    } else {
+                        s.config.software_uuids = s.config.software_uuids.filter { u => u != d.uuid }
+                    }
+                }
+            }
+            s.dirty = true
+            s.status = if next { "Software brightness fallback enabled." } else { "Hardware brightness enabled when available." }
+        },
+        Msg.ToggleSlowTimingAt(idx) => {
+            let .Some(d) = display_at(s, idx) else { return }
+            let bi = d.index
+            let next = !d.slow_timing
+            let _ = display_mini.bridge.MacBridge.display_bridge_set_timing_slow(bi, if next { 1i32 } else { 0i32 })
+            for i in 0..s.displays.len() {
+                if s.displays[i].uuid == d.uuid {
+                    s.displays[i].slow_timing = next
+                    if next {
+                        if !s.config.slow_uuids.contains(d.uuid) {
+                            s.config.slow_uuids.push(d.uuid.clone())
+                        }
+                    } else {
+                        s.config.slow_uuids = s.config.slow_uuids.filter { u => u != d.uuid }
+                    }
+                }
+            }
+            s.dirty = true
+            s.status = if next { "Slow DDC timing (150 ms)." } else { "Standard DDC timing (50 ms)." }
+        },
+        Msg.ToggleFavoriteAt(idx) => toggle_favorite_at(mut s, idx),
+        Msg.SetFavoriteAt { idx, mode, enabled } => set_favorite_at(mut s, idx, mode, enabled),
+        Msg.RemoveSavedFavorite { idx, fav } => {
+            let .Some(d) = display_at(s, idx) else { return }
+            let entry = display_mini.core.personalization_entry(s.config.personalization, d.uuid)
+            if fav < entry.favorites.len() {
+                let fr = entry.favorites[fav]
+                let next = display_mini.core.personalization_set_favorite(s.config.personalization, d.uuid, fr, false)
+                if next is .Some(p) {
+                    s.config.personalization = p
+                    s.dirty = true
+                    s.status = "Removed favorite resolution."
+                }
+            }
+        },
+        Msg.ToggleConnectedAt(idx) => {
+            let .Some(d) = display_at(s, idx) else { return }
+            let enabling = !d.online || d.owned_disconnected || !d.active
+            let rc = if enabling {
+                if d.builtin {
+                    display_mini.bridge.MacBridge.display_bridge_enable_display_waking(d.display_id, 1i32)
+                } else {
+                    display_mini.bridge.MacBridge.display_bridge_set_enabled_by_id(d.display_id, 1i32)
+                }
+            } else {
+                display_mini.bridge.MacBridge.display_bridge_set_enabled_by_id(d.display_id, 0i32)
+            }
+            if rc == 0i32 {
+                if enabling {
+                    s.config.owned_displays = display_mini.core.owned_displays_remove(s.config.owned_displays, d.uuid, d.display_id)
+                } else {
+                    let rec = display_mini.core.OwnedDisplay {
+                        uuid: d.uuid.clone(),
+                        display_id: d.display_id,
+                        name: d.name.clone(),
+                        builtin: d.builtin,
+                    }
+                    s.config.owned_displays = display_mini.core.owned_displays_add(s.config.owned_displays, rec)
+                }
+                s.dirty = true
+            }
+            refresh_displays(mut s)
+            s.status = if rc == 0i32 {
+                if enabling { "Enabled display connection." } else { "Disconnected — toggle on to reconnect." }
+            } else {
+                "Connection control refused or unavailable on this display/macOS."
+            }
+        },
+        Msg.RestoreDisplays => restore_owned(mut s),
+        Msg.DetectDDCAt(idx) => {
+            let .Some(d) = display_at(s, idx) else { return }
+            let bi = d.index
+            let rc = display_mini.bridge.MacBridge.display_bridge_ddc_probe(bi)
+            refresh_bridge_row(mut s, bi)
+            s.status = if rc == 0 {
+                if display_mini.bridge.MacBridge.display_bridge_volume_supported(bi) == 1i32 { "DDC probe complete: monitor controls detected." }
+                else { "DDC probe complete: no monitor volume route found." }
+            } else { "DDC helper unavailable or monitor did not answer." }
+        },
+        Msg.DetectAdvancedAt(idx) => {
+            let .Some(d) = display_at(s, idx) else { return }
+            let bi = d.index
+            let _ = display_mini.bridge.MacBridge.display_bridge_ddc_probe(bi)
+            refresh_bridge_row(mut s, bi)
+            refresh_displays(mut s)
+            s.status = "Monitor hardware detection finished."
+        },
+        Msg.SwitchInputAt { idx, input } => {
+            let .Some(d) = display_at(s, idx) else { return }
+            let rc = display_mini.bridge.MacBridge.display_bridge_switch_input(d.index, input.to_i32())
+            s.status = if rc == 0 { "Input switch command sent to ${display_mini.core.monitor_input_title(input)}." }
+            else { "Input switch failed or monitor did not answer." }
+        },
+        Msg.ApplyModeAt { idx, mode } => {
+            if s.resolution.active { return }
+            let .Some(d) = display_at(s, idx) else { return }
+            if mode >= d.modes.len() { return }
+            let chosen = d.modes[mode]
+            if chosen.id == d.current_mode_id { s.status = "That resolution is already active."; return }
+            let rc = display_mini.bridge.MacBridge.display_bridge_set_mode(d.index, chosen.id, 0)
+            if rc == 0 {
+                s.resolution = display_mini.core.start_resolution_preview(d.current_mode_id, chosen.id)
+                s.resolution_display = d.index
+                s.resolution_uuid = d.uuid.clone()
+                s.status = "Resolution preview started. Keep or revert within 15 seconds."
+            } else {
+                s.status = "macOS refused that resolution change."
+            }
+        },
+        Msg.ApplySizeAt { idx, size } => {
+            let .Some(d) = display_at(s, idx) else { return }
+            if pick_mode_for_size(d, size) is .Some(mode_idx) {
+                update(mut s, Msg.ApplyModeAt { idx, mode: mode_idx })
+            }
+        },
+        Msg.KeepResolution => {
+            if s.resolution.active {
+                s.resolution = display_mini.core.idle_resolution()
+                s.resolution_display = -1i32
+                s.resolution_uuid = ""
+                s.status = "Resolution kept."
+                refresh_displays(mut s)
+            }
+        },
+        Msg.RevertResolution => {
+            if s.resolution.active {
+                let orig = s.resolution.original_mode
+                let bi = s.resolution_display
+                s.resolution = display_mini.core.idle_resolution()
+                s.resolution_display = -1i32
+                s.resolution_uuid = ""
+                let rc = display_mini.bridge.MacBridge.display_bridge_set_mode(bi, orig, 0)
+                refresh_displays(mut s)
+                s.status = if rc == 0 { "Resolution reverted." } else { "Could not restore original resolution." }
+            }
+        },
+        Msg.Refresh => {
+            refresh_displays(mut s)
+        },
+        Msg.SavePreset { name } => {
+            if s.displays.len() == 0u64 || s.config.presets.len() >= display_mini.core.MAX_PRESETS {
+                s.status = "Preset limit reached or no display available."
+                return
+            }
+            let displays: Vec<display_mini.core.PresetDisplay> = []
+            for d in s.displays {
+                if d.online {
+                    displays.push(display_mini.core.PresetDisplay {
+                        uuid: d.uuid.clone(),
+                        name: d.name.clone(),
+                        brightness: d.brightness,
+                        volume: if d.volume_supported { .Some(d.volume) } else { .None },
+                    })
+                }
+            }
+            let clean_name = name.trim()
+            let error = display_mini.core.preset_library_error(s.config.presets, clean_name, displays, "")
+            if error is .Some(e) {
+                s.status = e
+            } else {
+                let id = "preset-${s.config.presets.len()}-${clean_name}"
+                let next = display_mini.core.preset_library_save(s.config.presets, id, clean_name, displays)
+                if next is .Some(ps) {
+                    s.config.presets = ps
+                    s.dirty = true
+                    s.status = "Saved preset “${clean_name}”."
+                }
+            }
+        },
+        Msg.DeletePreset(i) => {
+            if i < s.config.presets.len() {
+                let name = s.config.presets[i].name.clone()
+                s.config.presets = display_mini.core.preset_library_delete(s.config.presets, s.config.presets[i].id.clone())
+                s.dirty = true
+                s.status = "Deleted preset “${name}”."
+            }
+        },
+        Msg.ApplyPreset(i) => {
+            if i < s.config.presets.len() {
+                let preset = s.config.presets[i].clone()
+                apply_preset(mut s, preset)
+            }
+        },
+        Msg.RenamePreset { idx, name } => {
+            if idx < s.config.presets.len() {
+                let id = s.config.presets[idx].id.clone()
+                let next = display_mini.core.preset_library_rename(s.config.presets, id, name)
+                if next is .Some(ps) {
+                    s.config.presets = ps
+                    s.dirty = true
+                    s.status = "Renamed preset."
+                } else {
+                    s.status = "Use a unique preset name with 1–40 characters."
+                }
+            }
+        },
+        Msg.ToggleLinkedBrightness => {
+            s.config.linked_brightness_enabled = !s.config.linked_brightness_enabled
+            s.dirty = true
+            s.status = if s.config.linked_brightness_enabled { "Linked brightness enabled." } else { "Linked brightness disabled." }
+        },
+        Msg.LinkMode(mode) => {
+            s.config.link_selection.mode = if mode == 0u64 { display_mini.core.BrightnessLinkMode.All } else { display_mini.core.BrightnessLinkMode.Selected }
+            s.dirty = true
+        },
+        Msg.ToggleLinkMember(i) => {
+            if i < s.displays.len() {
+                let uuid = s.displays[i].uuid.clone()
+                if s.config.link_selection.display_uuids.contains(uuid) {
+                    s.config.link_selection.display_uuids = s.config.link_selection.display_uuids.filter { u => u != uuid }
+                } else if s.config.link_selection.display_uuids.len() < 64u64 {
+                    s.config.link_selection.display_uuids.push(uuid)
+                }
+                s.dirty = true
+            }
+        },
+        Msg.SaveScheduleEdit { idx, hour, minute, recurrence, preset_idx } => {
+            if hour > 23u64 || minute > 59u64 {
+                s.status = "Choose an hour from 0–23 and a minute from 0–59."
+                return
+            }
+            if s.config.presets.len() == 0u64 {
+                s.status = "Choose an existing preset. Save one in Presets first."
+                return
+            }
+            let pi = if preset_idx < s.config.presets.len() { preset_idx } else { 0u64 }
+            let rec = match recurrence {
+                1u64 => display_mini.core.ScheduleRecurrence.Weekdays,
+                2u64 => display_mini.core.ScheduleRecurrence.Weekends,
+                _ => display_mini.core.ScheduleRecurrence.Daily,
+            }
+            let lib = display_mini.core.ScheduleLibrary { schema: 1u64, schedules: s.config.schedules.clone() }
+            let replacing = idx >= 0i64 && idx.to_u64() < s.config.schedules.len()
+            let old_enabled = if replacing { s.config.schedules[idx.to_u64()].enabled } else { false }
+            let old_id = if replacing { s.config.schedules[idx.to_u64()].id.clone() } else { "schedule-${s.config.schedules.len()}-${hour}-${minute}" }
+            let rule = display_mini.core.PresetSchedule {
+                id: old_id, preset_id: s.config.presets[pi].id.clone(), hour, minute, recurrence: rec, enabled: old_enabled
+            }
+            let error = display_mini.core.schedule_library_error(lib, rule, replacing)
+            if error is .Some(e) {
+                s.status = e
+            } else {
+                let next = display_mini.core.schedule_library_save(lib, rule, replacing)
+                if next is .Some(l) {
+                    s.config.schedules = l.schedules
+                    s.dirty = true
+                    s.status = if replacing { "Updated schedule." } else { "Saved schedule at ${rule.hour}:${rule.minute}." }
+                }
+            }
+        },
+        Msg.ToggleSchedule(i) => {
+            if i < s.config.schedules.len() {
+                let sched = s.config.schedules[i].clone()
+                let lib = display_mini.core.ScheduleLibrary { schema: 1u64, schedules: s.config.schedules.clone() }
+                let next = display_mini.core.schedule_library_set_enabled(lib, sched.id, !sched.enabled)
+                if next is .Some(l) {
+                    s.config.schedules = l.schedules
+                    s.dirty = true
+                }
+            }
+        },
+        Msg.DeleteSchedule(i) => {
+            if i < s.config.schedules.len() {
+                let sched = s.config.schedules[i].clone()
+                let lib = display_mini.core.ScheduleLibrary { schema: 1u64, schedules: s.config.schedules.clone() }
+                let next = display_mini.core.schedule_library_delete(lib, sched.id)
+                s.config.schedules = next.schedules
+                let ids: Vec<str> = []
+                for r in s.config.schedules { ids.push(r.id.clone()) }
+                let occ = display_mini.core.ScheduleOccurrences { schema: 1u64, handled_ids: s.config.handled_ids.clone(), handled_days: s.config.handled_days.clone() }
+                let occ2 = display_mini.core.occurrences_retain(occ, ids)
+                s.config.handled_ids = occ2.handled_ids
+                s.config.handled_days = occ2.handled_days
+                s.dirty = true
+                s.status = "Deleted schedule."
+            }
+        },
+        Msg.ToggleShortcuts => {
+            s.config.shortcuts_enabled = !s.config.shortcuts_enabled
+            s.dirty = true
+            let failures = register_shortcuts(s.config)
+            s.status = if failures == 0i32 { "Keyboard shortcuts ${if s.config.shortcuts_enabled { "enabled" } else { "limited to restore" }}." }
+            else { "${failures} shortcut(s) could not register; another app may use them." }
+        },
+        Msg.SaveShortcut { action, key_code, mods } => {
+            let binding = display_mini.core.ShortcutBinding { key_code, mods }
+            let error = display_mini.core.shortcut_set_error(s.config.shortcuts, action, binding)
+            if error is .Some(e) {
+                s.status = e
+            } else {
+                let next = display_mini.core.shortcut_assign(s.config.shortcuts, action, binding)
+                if next is .Some(prefs) {
+                    s.config.shortcuts = prefs
+                    let failures = register_shortcuts(s.config)
+                    s.dirty = true
+                    s.status = if failures == 0i32 { "Shortcut saved." } else { "Saved, but ${failures} shortcut(s) could not register." }
+                }
+            }
+        },
+        Msg.ResetShortcuts => {
+            s.config.shortcuts = display_mini.core.default_shortcut_prefs()
+            let failures = register_shortcuts(s.config)
+            s.dirty = true
+            s.status = if failures == 0i32 { "Shortcuts reset to defaults." } else { "Reset, but ${failures} shortcut(s) could not register." }
+        },
+        Msg.RenameDisplay { idx, name } => {
+            let .Some(d) = display_at(s, idx) else { return }
+            let next = display_mini.core.personalization_rename(s.config.personalization, d.uuid, name)
+            if next is .Some(p) {
+                s.config.personalization = p
+                s.dirty = true
+                refresh_displays(mut s)
+                s.status = "Display name saved."
+            } else { s.status = "Use a display name of up to 40 characters without control characters." }
+        },
+        Msg.KeepAwake(minutes) => {
+            s.keep_awake_minutes = minutes
+            let next = display_mini.core.keep_awake_start(minutes)
+            if next is .Some(state) {
+                let rc = display_mini.bridge.MacBridge.display_bridge_keep_awake_start(state.remaining_seconds.to_i32())
+                if rc == 0 {
+                    s.keep_awake = state
+                    s.status = "Keeping displays awake for ${minutes} minutes."
+                } else {
+                    s.status = "Could not keep displays awake (power management error ${rc})."
+                }
+            } else {
+                s.status = "Choose a 15, 30 or 60 minute session."
+            }
+        },
+        Msg.KeepAwakeStop => {
+            let _ = display_mini.bridge.MacBridge.display_bridge_keep_awake_stop()
+            s.keep_awake = display_mini.core.new_keep_awake()
+            s.status = "Keep Displays Awake stopped."
+        },
+        Msg.DismissMessage => s.status = "",
+        Msg.Tick => tick_state(mut s),
+    }
+}
+
+fn mode_label_for(d: DisplayRow) -> str {
+    let .Some(cm) = current_mode_of(d) else { return "Unavailable" }
+    let density = if cm.pixel_width > cm.width { "HiDPI" } else { "Standard" }
+    if cm.refresh_milli_hz > 0u64 {
+        let hz = cm.refresh_milli_hz.to_f64() / 1000.0
+        "${cm.width} × ${cm.height} · ${density} · ${hz} Hz"
+    } else {
+        "${cm.width} × ${cm.height} · ${density}"
+    }
+}
+
+fn size_label_for(d: DisplayRow) -> str {
+    let .Some(cm) = current_mode_of(d) else { return "Unavailable" }
+    "${cm.width} × ${cm.height}"
+}
+
+fn fav_is_current(cur: Option<display_mini.core.FavoriteResolution>, fr: display_mini.core.FavoriteResolution) -> bool {
+    match cur {
+        .Some(c) => c == fr,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot for the native AppKit popover (rendered from Blood state)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+struct ModeSnap {
+    index: u64
+    label: str
+    size: str
+    detail: str
+    is_current: bool
+    is_favorite: bool
+}
+
+@derive(Eq, Show, std.Json)
+struct SizeSnap {
+    index: u64
+    label: str
+    is_current: bool
+}
+
+@derive(Eq, Show, std.Json)
+struct FavSnap {
+    title: str
+    detail: str
+    is_current: bool
+    is_favorite: bool
+    available: bool
+    mode_index: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+struct InputSnap {
+    code: u64
+    title: str
+    is_current: bool
+}
+
+@derive(Eq, Show, std.Json)
+struct DisplaySnap {
+    uuid: str
+    bridge_index: i32
+    name: str
+    system_name: str
+    builtin: bool
+    connected: bool
+    active: bool
+    can_disconnect: bool
+    brightness: f64
+    brightness_pct: str
+    brightness_method: str
+    native_brightness: bool
+    force_software: bool
+    slow_timing: bool
+    volume_supported: bool
+    volume: f64
+    volume_pct: str
+    volume_zero: bool
+    can_mute: bool
+    contrast_supported: bool
+    contrast: f64
+    contrast_pct: str
+    current_size: str
+    current_mode_label: str
+    modes: Vec<ModeSnap>
+    fav_modes: Vec<ModeSnap>
+    favorites: Vec<FavSnap>
+    all_resolutions: Vec<FavSnap>
+    sizes: Vec<SizeSnap>
+    current_size_index: u64
+    favorite_current: bool
+    refresh_modes: Vec<ModeSnap>
+    current_refresh_label: str
+    advanced_probed: bool
+    advanced_ok: bool
+    contrast_probe_ok: bool
+    input_probed: bool
+    input_current: i32
+    input_current_title: str
+    inputs: Vec<InputSnap>
+    ddc_ok: bool
+    ddc_transport_title: str
+    ddc_services: i32
+    ddc_delay: i32
+    ddc_b_ok: bool
+    ddc_b_title: str
+    ddc_b_summary: str
+    ddc_b_guidance: str
+    ddc_v_ok: bool
+    ddc_v_title: str
+    ddc_v_summary: str
+    ddc_v_guidance: str
+    brightness_mode_label: str
+    diagnostic_report: str
+    last_ddc_check: str
+    error: str
+    owned_disconnected: bool
+}
+
+@derive(Eq, Show, std.Json)
+struct PresetSnap {
+    index: u64
+    name: str
+    count_label: str
+    key_hint: str
+    lines: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+struct ScheduleSnap {
+    index: u64
+    preset_name: str
+    time_title: str
+    recurrence_title: str
+    summary: str
+    enabled: bool
+    missing: bool
+    hour: u64
+    minute: u64
+    recurrence_index: u64
+    preset_index: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+struct ShortcutSnap {
+    index: u64
+    title: str
+    keys: str
+    key_code: u32
+    mods: u8
+}
+
+@derive(Eq, Show, std.Json)
+struct KeyChoiceSnap {
+    code: u32
+    label: str
+}
+
+@derive(Eq, Show, std.Json)
+struct MemberSnap {
+    index: u64
+    name: str
+    uuid: str
+    included: bool
+    offline: bool
+}
+
+@derive(Eq, Show, std.Json)
+struct Snap {
+    tab: u64
+    status: str
+    displays: Vec<DisplaySnap>
+    selected: u64
+    presets: Vec<PresetSnap>
+    schedules: Vec<ScheduleSnap>
+    shortcuts: Vec<ShortcutSnap>
+    shortcuts_enabled: bool
+    key_choices: Vec<KeyChoiceSnap>
+    link_enabled: bool
+    link_mode: u64
+    link_members: Vec<MemberSnap>
+    link_missing: Vec<str>
+    link_warning: str
+    resolution_active: bool
+    resolution_name: str
+    resolution_seconds: u32
+    unresolved_recovery: bool
+    keep_awake_active: bool
+    keep_awake_label: str
+    keep_awake_minutes: u64
+    helper_available: bool
+}
+
+fn ddc_status_kind(code: i32) -> display_mini.core.DDCControlStatus {
+    match code {
+        0i32 => display_mini.core.DDCControlStatus.Ok,
+        1i32 => display_mini.core.DDCControlStatus.Unsupported,
+        2i32 => display_mini.core.DDCControlStatus.InvalidReply,
+        3i32 => display_mini.core.DDCControlStatus.InvalidRange,
+        4i32 => display_mini.core.DDCControlStatus.WriteError,
+        5i32 => display_mini.core.DDCControlStatus.ReadError,
+        _ => display_mini.core.DDCControlStatus.NotAvailable,
+    }
+}
+
+fn ddc_transport_kind(code: i32) -> display_mini.core.DDCTransportKind {
+    match code {
+        0i32 => display_mini.core.DDCTransportKind.Standard,
+        1i32 => display_mini.core.DDCTransportKind.Mcdp,
+        2i32 => display_mini.core.DDCTransportKind.None,
+        _ => display_mini.core.DDCTransportKind.Ambiguous,
+    }
+}
+
+fn ddc_summary_text(current: i32, maximum: i32, attempts: i32) -> str {
+    let base = "${attempts} ${if attempts == 1i32 { "attempt" } else { "attempts" }}"
+    if current >= 0i32 && maximum > 0i32 {
+        "${current} / ${maximum} · ${base}"
+    } else {
+        base
+    }
+}
+
+fn mode_snap(m: ModeRow, index: u64, current_id: i32, entry: display_mini.core.PersonalizationEntry) -> ModeSnap {
+    let fav = mode_favorite(m)
+    let density = if m.pixel_width > m.width { "HiDPI" } else { "Standard" }
+    let detail = if m.refresh_milli_hz == 0u64 { density } else {
+        let hz = m.refresh_milli_hz.to_f64() / 1000.0
+        "${density} · ${hz} Hz"
+    }
+    let size = "${m.width} × ${m.height}"
+    ModeSnap {
+        index,
+        label: "${size} · ${detail}",
+        size,
+        detail,
+        is_current: m.id == current_id,
+        is_favorite: entry.favorites.contains(fav),
+    }
+}
+
+fn display_snap(d: DisplayRow, cfg: PersistedConfig, active_count: u64, pending: bool, sel_idx: u64) -> DisplaySnap {
+    let entry = display_mini.core.personalization_entry(cfg.personalization, d.uuid)
+    let modes: Vec<ModeSnap> = []
+    let fav_modes: Vec<ModeSnap> = []
+    let all_favs: Vec<display_mini.core.FavoriteResolution> = []
+    for i in 0..d.modes.len() {
+        let ms = mode_snap(d.modes[i], i, d.current_mode_id, entry)
+        if ms.is_favorite { fav_modes.push(mode_snap(d.modes[i], i, d.current_mode_id, entry)) }
+        modes.push(ms)
+        let fr = mode_favorite(d.modes[i])
+        if !all_favs.contains(fr) { all_favs.push(fr) }
+    }
+    let all_resolutions: Vec<FavSnap> = []
+    let cur_fav: Option<display_mini.core.FavoriteResolution> = if current_mode_of(d) is .Some(cm) { .Some(mode_favorite(cm)) } else { .None }
+    for fr in all_favs {
+        let is_cur = fav_is_current(cur_fav, fr)
+        let mode_ix: Option<u64> = .None
+        let mi = 0u64
+        let found = false
+        for m in d.modes {
+            if mode_favorite(m) == fr { mode_ix = .Some(mi); found = true }
+            mi += 1u64
+        }
+        all_resolutions.push(FavSnap {
+            title: display_mini.core.resolution_title(fr),
+            detail: display_mini.core.resolution_detail(fr),
+            is_current: is_cur,
+            is_favorite: entry.favorites.contains(fr),
+            available: found,
+            mode_index: mode_ix,
+        })
+    }
+    let favorites: Vec<FavSnap> = []
+    for fr in entry.favorites {
+        let mode_ix: Option<u64> = .None
+        let mi = 0u64
+        let found = false
+        for m in d.modes {
+            if mode_favorite(m) == fr { mode_ix = .Some(mi); found = true }
+            mi += 1u64
+        }
+        favorites.push(FavSnap {
+            title: display_mini.core.resolution_title(fr),
+            detail: display_mini.core.resolution_detail(fr),
+            is_current: fav_is_current(cur_fav, fr),
+            is_favorite: true,
+            available: found,
+            mode_index: mode_ix,
+        })
+    }
+    let sizes: Vec<SizeSnap> = []
+    let cur_size_index = 0u64
+    for i in 0..d.modes.len() {
+        let m = d.modes[i]
+        let seen = false
+        for s_ix in 0..sizes.len() {
+            let first_ix = sizes[s_ix].index
+            if same_size(d.modes[first_ix], m) { seen = true }
+        }
+        if !seen {
+            let label = "${m.width} × ${m.height}"
+            if current_mode_of(d) is .Some(cm) {
+                if same_size(cm, m) {
+                    cur_size_index = sizes.len()
+                }
+            }
+            sizes.push(SizeSnap { index: sizes.len(), label, is_current: false })
+        }
+    }
+    let sizes_final: Vec<SizeSnap> = []
+    for i in 0..sizes.len() {
+        sizes_final.push(SizeSnap { index: i, label: sizes[i].label.clone(), is_current: i == cur_size_index })
+    }
+    let refresh_modes: Vec<ModeSnap> = []
+    let current_refresh_label = if current_mode_of(d) is .Some(cm) {
+        if cm.refresh_milli_hz == 0u64 { "Default" } else { "${cm.refresh_milli_hz.to_f64() / 1000.0} Hz" }
+    } else { "Unavailable" }
+    for i in 0..d.modes.len() {
+        let m = d.modes[i]
+        if current_mode_of(d) is .Some(cm) {
+            if same_size(cm, m) {
+                refresh_modes.push(mode_snap(m, i, d.current_mode_id, entry))
+            }
+        }
+    }
+    let payload = if !d.builtin {
+        let inputs: Vec<InputSnap> = []
+        let codes: [u64; 7] = [1u64, 3u64, 4u64, 15u64, 16u64, 17u64, 18u64]
+        for c in codes {
+            inputs.push(InputSnap { code: c, title: display_mini.core.monitor_input_title(c), is_current: d.input_probed && d.input_current == c.to_i32() })
+        }
+        let cur_title = if d.input_probed && d.input_current > 0i32 {
+            display_mini.core.monitor_input_title(d.input_current.to_u64())
+        } else { "Not detected" }
+        let bkind = ddc_status_kind(d.ddc_b_status)
+        let vkind = ddc_status_kind(d.ddc_v_status)
+        let probe_opt: Option<display_mini.core.DDCProbe> = if d.ddc_ok {
+            .Some(display_mini.core.DDCProbe {
+                schema: 1u64,
+                uuid: d.uuid.clone(),
+                transport: ddc_transport_kind(d.ddc_transport),
+                service_count: if d.ddc_services < 0 { 0u64 } else { d.ddc_services.to_u64() },
+                delay_ms: if d.ddc_delay < 0 { 0u64 } else { d.ddc_delay.to_u64() },
+                brightness: display_mini.core.DDCControlProbe {
+                    status: bkind,
+                    attempts: if d.ddc_b_attempts < 0 { 0u64 } else { d.ddc_b_attempts.to_u64() },
+                    current: if d.ddc_b_current >= 0 { .Some(d.ddc_b_current.to_u64()) } else { .None },
+                    maximum: if d.ddc_b_max >= 0 { .Some(d.ddc_b_max.to_u64()) } else { .None },
+                    error_code: .None,
+                },
+                volume: display_mini.core.DDCControlProbe {
+                    status: vkind,
+                    attempts: if d.ddc_v_attempts < 0 { 0u64 } else { d.ddc_v_attempts.to_u64() },
+                    current: if d.ddc_v_current >= 0 { .Some(d.ddc_v_current.to_u64()) } else { .None },
+                    maximum: if d.ddc_v_max >= 0 { .Some(d.ddc_v_max.to_u64()) } else { .None },
+                    error_code: .None,
+                },
+            })
+        } else { .None }
+        let mode_label = if d.force_software { "Software only" } else if d.native_brightness { "Native + software" } else if d.ddc_ok { "DDC + software" } else { "Software fallback" }
+        let notes: Vec<str> = [
+            "Brightness mode: ${mode_label}",
+            "Volume: ${if d.volume_supported { "supported" } else { "unavailable" }}",
+            "Software fallback: ${if d.force_software { "on" } else { "off" }}",
+            "Timing: ${if d.slow_timing { "Slow" } else { "Standard" }}",
+        ]
+        let rep_lines = display_mini.core.diagnostic_report(d.name, if d.slow_timing { display_mini.core.DDCTiming.Slow } else { display_mini.core.DDCTiming.Standard }, probe_opt, notes)
+        let report = ""
+        for ln in rep_lines {
+            if !report.is_empty() { report.push("\n") }
+            report.push(ln)
+        }
+        DisplaySnap {
+            uuid: d.uuid.clone(), bridge_index: d.index, name: d.name.clone(), system_name: d.system_name.clone(),
+            builtin: false, connected: d.online, active: d.active,
+            can_disconnect: display_mini.core.may_disconnect(d.active, active_count, pending),
+            brightness: d.brightness, brightness_pct: "${(d.brightness * 100.0 + 0.5).to_u64()}%",
+            brightness_method: if d.force_software { "Software" } else if d.ddc_ok { "DDC" } else { "Software" },
+            native_brightness: d.native_brightness, force_software: d.force_software, slow_timing: d.slow_timing,
+            volume_supported: d.volume_supported, volume: d.volume,
+            volume_pct: if d.volume_supported { "${(d.volume * 100.0 + 0.5).to_u64()}%" } else { "Unavailable" },
+            volume_zero: d.volume_supported && d.volume <= 0.001,
+            can_mute: d.volume_supported && d.ddc_ok,
+            contrast_supported: d.contrast_supported, contrast: d.contrast, contrast_pct: "${(d.contrast * 100.0 + 0.5).to_u64()}%",
+            current_size: size_label_for(d),
+            current_mode_label: mode_label_for(d),
+            modes, fav_modes, favorites, all_resolutions, sizes: sizes_final, current_size_index: cur_size_index,
+            favorite_current: match cur_fav { .Some(c) => entry.favorites.contains(c), .None => false },
+            refresh_modes, current_refresh_label,
+            advanced_probed: d.advanced_ok, advanced_ok: d.advanced_ok, contrast_probe_ok: d.contrast_probe_ok,
+            input_probed: d.input_probed, input_current: d.input_current, input_current_title: cur_title, inputs,
+            ddc_ok: d.ddc_ok, ddc_transport_title: display_mini.core.ddc_transport_title(ddc_transport_kind(d.ddc_transport)),
+            ddc_services: d.ddc_services, ddc_delay: d.ddc_delay,
+            ddc_b_ok: d.ddc_ok && d.ddc_b_status == 0i32, ddc_b_title: display_mini.core.ddc_status_title(bkind),
+            ddc_b_summary: ddc_summary_text(d.ddc_b_current, d.ddc_b_max, d.ddc_b_attempts),
+            ddc_b_guidance: display_mini.core.ddc_status_guidance(bkind),
+            ddc_v_ok: d.ddc_ok && d.ddc_v_status == 0i32, ddc_v_title: display_mini.core.ddc_status_title(vkind),
+            ddc_v_summary: ddc_summary_text(d.ddc_v_current, d.ddc_v_max, d.ddc_v_attempts),
+            ddc_v_guidance: display_mini.core.ddc_status_guidance(vkind),
+            brightness_mode_label: mode_label,
+            diagnostic_report: report, last_ddc_check: d.last_ddc_check.clone(), error: d.error.clone(),
+            owned_disconnected: d.owned_disconnected,
+        }
+    } else {
+        DisplaySnap {
+            uuid: d.uuid.clone(), bridge_index: d.index, name: d.name.clone(), system_name: d.system_name.clone(),
+            builtin: true, connected: d.online, active: d.active,
+            can_disconnect: display_mini.core.may_disconnect(d.active, active_count, pending),
+            brightness: d.brightness, brightness_pct: "${(d.brightness * 100.0 + 0.5).to_u64()}%",
+            brightness_method: if d.force_software { "Software" } else if d.native_brightness { "Native" } else { "Software" },
+            native_brightness: d.native_brightness, force_software: d.force_software, slow_timing: d.slow_timing,
+            volume_supported: false, volume: 0.0, volume_pct: "Unavailable", volume_zero: false, can_mute: false,
+            contrast_supported: false, contrast: 0.0, contrast_pct: "Unavailable",
+            current_size: size_label_for(d),
+            current_mode_label: mode_label_for(d),
+            modes, fav_modes, favorites, all_resolutions, sizes: sizes_final, current_size_index: cur_size_index,
+            favorite_current: match cur_fav { .Some(c) => entry.favorites.contains(c), .None => false },
+            refresh_modes, current_refresh_label,
+            advanced_probed: false, advanced_ok: false, contrast_probe_ok: false,
+            input_probed: false, input_current: -1i32, input_current_title: "", inputs: [],
+            ddc_ok: false, ddc_transport_title: "", ddc_services: 0i32, ddc_delay: 0i32,
+            ddc_b_ok: false, ddc_b_title: "", ddc_b_summary: "", ddc_b_guidance: "",
+            ddc_v_ok: false, ddc_v_title: "", ddc_v_summary: "", ddc_v_guidance: "",
+            brightness_mode_label: "",
+            diagnostic_report: "", last_ddc_check: "", error: d.error.clone(), owned_disconnected: d.owned_disconnected,
+        }
+    }
+    payload
+}
+
+fn build_snapshot(s: AppState) -> Snap needs { display_mini.bridge.MacBridge } {
+    let active_count = 0u64
+    for d in s.displays { if d.active { active_count += 1u64 } }
+    let displays: Vec<DisplaySnap> = []
+    for i in 0..s.displays.len() {
+        displays.push(display_snap(s.displays[i].clone(), s.config, active_count, false, i))
+    }
+    let presets: Vec<PresetSnap> = []
+    for i in 0..s.config.presets.len() {
+        let p = s.config.presets[i].clone()
+        let lines: Vec<str> = []
+        for pd in p.displays {
+            let dname = display_mini.core.personalization_entry(s.config.personalization, pd.uuid).name ?? pd.name.clone()
+            let vol = if pd.volume is .Some(v) { " · Volume ${(v * 100.0 + 0.5).to_u64()}%" } else { "" }
+            lines.push("${dname} · ☀ ${(pd.brightness * 100.0 + 0.5).to_u64()}%${vol}")
+        }
+        let key_hint = if i < 3u64 && i + 6u64 < s.config.shortcuts.len() {
+            display_mini.core.shortcut_binding_label(s.config.shortcuts[i + 6u64])
+        } else { "" }
+        presets.push(PresetSnap { index: i, name: p.name.clone(), count_label: "${p.displays.len()} screen(s)", key_hint, lines })
+    }
+    let schedules: Vec<ScheduleSnap> = []
+    for i in 0..s.config.schedules.len() {
+        let r = s.config.schedules[i].clone()
+        let preset_name_opt: Option<str> = .None
+        let preset_ix: Option<u64> = .None
+        for pi in 0..s.config.presets.len() {
+            if s.config.presets[pi].id == r.preset_id {
+                preset_name_opt = .Some(s.config.presets[pi].name.clone())
+                preset_ix = .Some(pi)
+            }
+        }
+        let pname = preset_name_opt ?? "Missing preset"
+        let rec_title = display_mini.core.schedule_recurrence_title(r.recurrence)
+        let rec_index = match r.recurrence {
+            display_mini.core.ScheduleRecurrence.Weekdays => 1u64,
+            display_mini.core.ScheduleRecurrence.Weekends => 2u64,
+            _ => 0u64,
+        }
+        let time_title = display_mini.core.schedule_time_title(r)
+        schedules.push(ScheduleSnap {
+            index: i,
+            preset_name: pname.clone(),
+            time_title: time_title.clone(),
+            recurrence_title: rec_title.clone(),
+            summary: "${time_title} · ${rec_title}",
+            enabled: r.enabled,
+            missing: preset_name_opt.is_none(),
+            hour: r.hour, minute: r.minute, recurrence_index: rec_index, preset_index: preset_ix,
+        })
+    }
+    let shortcuts: Vec<ShortcutSnap> = []
+    for i in 0..s.config.shortcuts.len() {
+        shortcuts.push(ShortcutSnap {
+            index: i,
+            title: display_mini.core.shortcut_action_title(i),
+            keys: display_mini.core.shortcut_binding_label(s.config.shortcuts[i]),
+            key_code: s.config.shortcuts[i].key_code,
+            mods: s.config.shortcuts[i].mods,
+        })
+    }
+    let key_codes: [u32; 64] = [
+        126u32, 125u32, 123u32, 124u32,
+        0u32, 11u32, 8u32, 2u32, 14u32, 3u32, 5u32, 4u32, 34u32,
+        38u32, 40u32, 37u32, 46u32, 45u32, 31u32, 35u32,
+        12u32, 15u32, 1u32, 17u32, 32u32, 9u32, 13u32, 7u32,
+        16u32, 6u32,
+        29u32, 18u32, 19u32, 20u32, 21u32, 23u32, 22u32, 26u32,
+        28u32, 25u32,
+        122u32, 120u32, 99u32, 118u32, 96u32, 97u32, 98u32,
+        100u32, 101u32, 109u32, 103u32, 111u32,
+        49u32, 115u32, 119u32, 116u32, 121u32, 47u32, 43u32,
+        30u32, 33u32, 39u32, 41u32, 42u32,
+    ]
+    let key_choices: Vec<KeyChoiceSnap> = []
+    for c in key_codes { key_choices.push(KeyChoiceSnap { code: c, label: display_mini.core.shortcut_key_label(c) }) }
+    let link_members: Vec<MemberSnap> = []
+    for i in 0..s.displays.len() {
+        let d = s.displays[i].clone()
+        link_members.push(MemberSnap {
+            index: i,
+            name: d.name.clone(),
+            uuid: d.uuid.clone(),
+            included: display_mini.core.link_selection_includes(s.config.link_selection, d.uuid),
+            offline: !d.online,
+        })
+    }
+    let link_missing: Vec<str> = []
+    for u in s.config.link_selection.display_uuids {
+        let found = false
+        for d in s.displays { if d.uuid == u { found = true } }
+        if !found { link_missing.push(u.clone()) }
+    }
+    let link_warning = if s.config.link_selection.mode == display_mini.core.BrightnessLinkMode.Selected
+        && s.config.link_selection.display_uuids.len() < 2u64 {
+        "Choose at least two screens to link their brightness."
+    } else { "" }
+    let res_name = if s.resolution.active && !s.resolution_uuid.is_empty() {
+        let found = ""
+        for d in s.displays {
+            if d.uuid == s.resolution_uuid { found = d.name.clone() }
+        }
+        if found.is_empty() {
+            if current_mode_of(s.displays[0]) is .Some(cm) { "${cm.width} × ${cm.height}" } else { "" }
+        } else { found }
+    } else { "" }
+    let unresolved = false
+    for d in s.displays { if d.owned_disconnected { unresolved = true } }
+    Snap {
+        tab: s.tab,
+        status: s.status.clone(),
+        displays,
+        selected: s.selected,
+        presets,
+        schedules,
+        shortcuts,
+        shortcuts_enabled: s.config.shortcuts_enabled,
+        key_choices,
+        link_enabled: s.config.linked_brightness_enabled,
+        link_mode: if s.config.link_selection.mode == display_mini.core.BrightnessLinkMode.All { 0u64 } else { 1u64 },
+        link_members,
+        link_missing,
+        link_warning,
+        resolution_active: s.resolution.active,
+        resolution_name: res_name,
+        resolution_seconds: s.resolution.seconds_remaining,
+        unresolved_recovery: unresolved && !s.resolution.active,
+        keep_awake_active: s.keep_awake.active,
+        keep_awake_label: display_mini.core.keep_awake_label(s.keep_awake),
+        keep_awake_minutes: s.keep_awake_minutes.to_u64(),
+        helper_available: display_mini.bridge.MacBridge.display_bridge_helper_available() == 1i32,
+    }
+}
+
+
+fn tick_fingerprint(s: AppState) -> str {
+    let out = "${s.status}|${s.resolution.active}:${s.resolution.seconds_remaining}|${s.keep_awake.active}:${s.keep_awake.remaining_seconds}|"
+    for d in s.displays {
+        out.push("${d.brightness.to_i64()}:${d.volume.to_i64()}:${d.contrast.to_i64()}:${d.online}:${d.active}:${d.current_mode_id};")
+    }
+    out
+}
+
+fn push_snapshot(s: AppState) needs { display_mini.bridge.MacBridge } {
+    let json = std.json.encode(build_snapshot(s))
+    let _ = display_mini.bridge.MacBridge.display_bridge_ui_set_snapshot(json)
+}
+
+fn bridge_pending_text() -> str needs { display_mini.bridge.MacBridge } {
+    let b: Vec<u8> = []
+    let n = display_mini.bridge.MacBridge.display_bridge_pending_text_len()
+    if n <= 0 { return "" }
+    for off in 0..n {
+        let byte = display_mini.bridge.MacBridge.display_bridge_pending_text_byte(off)
+        if byte >= 0 { b.push(byte.to_u8()) }
+    }
+    std.text.from_utf8(b) ?? ""
+}
+
+fn handle_action(mut s: AppState, code: i32, index: i32, arg: i32, flag: i32, extra: i32, value: f64, text: str) needs { display_mini.bridge.MacBridge } {
+    let idx = if index < 0 { 0u64 } else { index.to_u64() }
+    let a = if arg < 0 { 0i32 } else { arg }
+    match code {
+        1i32 => update(mut s, Msg.Tab(a.to_u64())),
+        2i32 => select_display(mut s, idx),
+        3i32 => update(mut s, Msg.BrightnessAt { idx, value: value.to_f32() }),
+        4i32 => update(mut s, Msg.VolumeAt { idx, value: value.to_f32() }),
+        5i32 => update(mut s, Msg.ContrastAt { idx, value: value.to_f32() }),
+        6i32 => update(mut s, Msg.MuteAt(idx)),
+        7i32 => update(mut s, Msg.ToggleForceSoftwareAt(idx)),
+        8i32 => update(mut s, Msg.ToggleSlowTimingAt(idx)),
+        9i32 => update(mut s, Msg.ToggleFavoriteAt(idx)),
+        10i32 => update(mut s, Msg.ToggleConnectedAt(idx)),
+        11i32 => update(mut s, Msg.RestoreDisplays),
+        12i32 => update(mut s, Msg.DetectDDCAt(idx)),
+        13i32 => update(mut s, Msg.DetectAdvancedAt(idx)),
+        14i32 => update(mut s, Msg.SwitchInputAt { idx, input: a.to_u64() }),
+        15i32 => update(mut s, Msg.ApplyModeAt { idx, mode: a.to_u64() }),
+        16i32 => update(mut s, Msg.KeepResolution),
+        17i32 => update(mut s, Msg.RevertResolution),
+        18i32 => update(mut s, Msg.Refresh),
+        19i32 => update(mut s, Msg.SavePreset { name: text.clone() }),
+        20i32 => update(mut s, Msg.DeletePreset(idx)),
+        21i32 => update(mut s, Msg.ApplyPreset(idx)),
+        22i32 => update(mut s, Msg.RenamePreset { idx, name: text.clone() }),
+        23i32 => update(mut s, Msg.ToggleLinkedBrightness),
+        24i32 => update(mut s, Msg.LinkMode(a.to_u64())),
+        25i32 => update(mut s, Msg.ToggleLinkMember(idx)),
+        26i32 => {
+            let edit_idx = if index < 0 { -1i64 } else { index.to_i64() }
+            update(mut s, Msg.SaveScheduleEdit {
+                idx: edit_idx,
+                hour: a.to_u64(),
+                minute: flag.to_u64(),
+                recurrence: value.to_u64(),
+                preset_idx: if extra < 0 { 0u64 } else { extra.to_u64() },
+            })
+        },
+        27i32 => update(mut s, Msg.ToggleSchedule(idx)),
+        28i32 => update(mut s, Msg.DeleteSchedule(idx)),
+        29i32 => update(mut s, Msg.ToggleShortcuts),
+        30i32 => update(mut s, Msg.SaveShortcut { action: idx, key_code: a.to_u32(), mods: flag.to_u8() }),
+        31i32 => update(mut s, Msg.ResetShortcuts),
+        32i32 => update(mut s, Msg.RenameDisplay { idx, name: text.clone() }),
+        33i32 => update(mut s, Msg.KeepAwake(a.to_u32())),
+        34i32 => update(mut s, Msg.KeepAwakeStop),
+        35i32 => update(mut s, Msg.DismissMessage),
+        36i32 => update(mut s, Msg.ApplySizeAt { idx, size: a.to_u64() }),
+        37i32 => update(mut s, Msg.SetFavoriteAt { idx, mode: a.to_u64(), enabled: flag == 1i32 }),
+        38i32 => update(mut s, Msg.DetectDDCAt(idx)),
+        39i32 => update(mut s, Msg.RemoveSavedFavorite { idx, fav: a.to_u64() }),
+        _ => (),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { display_mini.bridge.MacBridge, std.sys.Host } {
+        let wake_helper = display_mini.bridge.MacBridge.display_bridge_run_wake_helper_if_requested()
+        if wake_helper >= 0i32 { return wake_helper.to_u8() }
+        if display_mini.bridge.MacBridge.display_bridge_other_instance_running() == 1i32 { return 0u8 }
+        let started = display_mini.bridge.MacBridge.display_bridge_ui_init()
+        if started == 0i32 { return 2u8 }
+        let cfg = load_config()
+        let state = AppState { config: cfg, status: "" }
+        refresh_displays(mut state)
+        if state.dirty {
+            let _ = save_config(state.config)
+            state.dirty = false
+        }
+        state.display_change_generation = display_mini.bridge.MacBridge.display_bridge_display_change_generation()
+        let startup_now = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+        let observer_mask = display_mini.bridge.MacBridge.display_bridge_display_observer_mask()
+        let startup_online = display_mini.bridge.MacBridge.display_bridge_online_display_count()
+        let startup_lid = display_mini.bridge.MacBridge.display_bridge_lid_closed()
+        recovery_log("startup observers=${observer_mask} generation=${state.display_change_generation} displays=${state.displays.len()} online=${startup_online} lid_closed=${startup_lid}")
+        evaluate_auto_recovery(mut state, startup_now, "startup")
+        let qa_tab = std.sys.Env.var("DM_QA_TAB") ?? ""
+        if qa_tab == "1" { state.tab = 1u64 }
+        let qa_actions_raw = std.sys.Env.var("DM_QA_ACTIONS") ?? ""
+        let qa_actions: Vec<str> = if qa_actions_raw.is_empty() { [] } else { qa_actions_raw.split(";") }
+        let qa_pos = 0u64
+        let qa_next: i64 = 0i64
+        let failures = register_shortcuts(state.config)
+        if failures > 0i32 { state.status = "${failures} shortcut(s) could not register; another app may use them." }
+        push_snapshot(state)
+        let last_tick = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+        let running = true
+        while running {
+            let pump_ms = if state.auto_recovery.active && !state.auto_recovery.exhausted { 30i32 } else { 150i32 }
+            let got = display_mini.bridge.MacBridge.display_bridge_ui_pump(pump_ms)
+            if qa_pos < qa_actions.len() {
+                let qa_now = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+                if qa_now >= qa_next {
+                    let item = qa_actions[qa_pos].trim()
+                    let parts = item.split(",")
+                    if parts.len() >= 6u64 {
+                        let qcode = (std.num.parse_i64(parts[0]) catch { _ => 0i64 }).to_i32()
+                        let qindex = (std.num.parse_i64(parts[1]) catch { _ => 0i64 }).to_i32()
+                        let qarg = (std.num.parse_i64(parts[2]) catch { _ => 0i64 }).to_i32()
+                        let qflag = (std.num.parse_i64(parts[3]) catch { _ => 0i64 }).to_i32()
+                        let qextra = (std.num.parse_i64(parts[4]) catch { _ => 0i64 }).to_i32()
+                        let qvalue = std.num.parse_f64(parts[5]) catch { _ => 0.0 }
+                        let qtext = if parts.len() > 6u64 { parts[6].clone() } else { "" }
+                        qa_pos += 1u64
+                        if qcode == 0i32 {
+                            qa_next = qa_now + (qvalue * 1000.0).to_i64()
+                        } else if qcode == 100i32 {
+                            running = false
+                        } else {
+                            handle_action(mut state, qcode, qindex, qarg, qflag, qextra, qvalue, qtext)
+                            if state.dirty {
+                                let _ = save_config(state.config)
+                                state.dirty = false
+                            }
+                            push_snapshot(state)
+                            qa_next = qa_now + 500i64
+                        }
+                        continue
+                    } else {
+                        qa_pos += 1u64
+                    }
+                }
+            }
+            if !running { break }
+            if got == 1i32 {
+                let code = display_mini.bridge.MacBridge.display_bridge_pending_action()
+                let index = display_mini.bridge.MacBridge.display_bridge_pending_index()
+                let arg = display_mini.bridge.MacBridge.display_bridge_pending_arg()
+                let flag = display_mini.bridge.MacBridge.display_bridge_pending_flag()
+                let extra = display_mini.bridge.MacBridge.display_bridge_pending_extra()
+                let value = display_mini.bridge.MacBridge.display_bridge_pending_value()
+                let text = bridge_pending_text()
+                display_mini.bridge.MacBridge.display_bridge_clear_action()
+                if code == 100i32 {
+                    running = false
+                } else {
+                    handle_action(mut state, code, index, arg, flag, extra, value, text)
+                    if state.dirty {
+                        let _ = save_config(state.config)
+                        state.dirty = false
+                    }
+                    push_snapshot(state)
+                }
+            } else {
+                let now = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+                if now - last_tick >= 1000i64 {
+                    last_tick = now
+                    let before_tick = tick_fingerprint(state)
+                    update(mut state, Msg.Tick)
+                    if !state.auto_recovery.active
+                        && (display_mini.bridge.MacBridge.display_bridge_online_display_count() == 0i32
+                            || display_mini.bridge.MacBridge.display_bridge_active_display_count() == 0i32)
+                        && display_mini.bridge.MacBridge.display_bridge_lid_closed() == 0i32 {
+                        refresh_displays(mut state)
+                        evaluate_auto_recovery(mut state, now, "watchdog")
+                    }
+                    let changed = state.dirty || before_tick != tick_fingerprint(state)
+                    if state.dirty {
+                        let _ = save_config(state.config)
+                        state.dirty = false
+                    }
+                    if changed { push_snapshot(state) }
+                }
+            }
+            let loop_now = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+            let generation = display_mini.bridge.MacBridge.display_bridge_display_change_generation()
+            if generation != state.display_change_generation {
+                state.display_change_generation = generation
+                recovery_log("display-change generation=${generation}")
+                refresh_displays(mut state)
+                evaluate_auto_recovery(mut state, loop_now, "display-change")
+                if state.dirty {
+                    let _ = save_config(state.config)
+                    state.dirty = false
+                }
+                push_snapshot(state)
+            }
+            if state.auto_recovery.active {
+                let before_auto = tick_fingerprint(state)
+                poll_auto_recovery(mut state)
+                let auto_changed = state.dirty || before_auto != tick_fingerprint(state)
+                if state.dirty {
+                    let _ = save_config(state.config)
+                    state.dirty = false
+                }
+                if auto_changed { push_snapshot(state) }
+            }
+        }
+        let _ = display_mini.bridge.MacBridge.display_bridge_shortcut_reset()
+        let _ = display_mini.bridge.MacBridge.display_bridge_keep_awake_stop()
+        display_mini.bridge.MacBridge.display_bridge_ui_finish()
+        display_mini.bridge.MacBridge.display_bridge_shutdown()
+        0u8
+    }
+}

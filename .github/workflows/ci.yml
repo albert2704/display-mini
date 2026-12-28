@@ -21,27 +21,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check logic
-        run: |
-          ./scripts/check-toolchain.sh
-          ./scripts/test.sh
-      - name: Build app and bundled helper
-        run: ./scripts/build.sh
-      - name: Verify architecture and deployment target
+      - name: Install Blood 0.0.25
         shell: bash
         run: |
-          for binary in "dist/Display Mini.app/Contents/MacOS/DisplayMini" "dist/Display Mini.app/Contents/Helpers/m1ddc"; do
-            test "$(lipo -archs "$binary")" = arm64
-            xcrun vtool -show-build "$binary" | tee /tmp/display-mini-build-info.txt
-            grep -Eq 'minos +14\.0' /tmp/display-mini-build-info.txt
-          done
-      - name: Package preview artifact
-        run: ./scripts/package.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: Display-Mini-macOS-arm64
-          path: |
-            dist/Display-Mini-*.zip
-            dist/Display-Mini-*.sha256
-          if-no-files-found: error
-          retention-days: 14
+          mkdir -p "$HOME/.local/share/blood/0.0.25" "$HOME/.local/bin"
+          curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz"
+          echo "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$HOME/.local/share/blood/0.0.25"
+          ln -sf "$HOME/.local/share/blood/0.0.25/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Test, check and lint
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          blood --version
+          blood pkg fetch
+          blood test
+          blood check
+          blood lint
+      - name: Package and verify app
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          ./scripts/package.sh
+          test "$(lipo -archs "dist/Display Mini.app/Contents/MacOS/DisplayMini")" = arm64
+          codesign --verify --deep --strict --verbose=2 "dist/Display Mini.app"

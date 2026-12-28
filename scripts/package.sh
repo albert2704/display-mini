@@ -1,20 +1,27 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
-APP_VERSION="$(cat VERSION)"
-APP="dist/Display Mini.app"
-if [ ! -d "$APP" ]; then
-  printf 'Build the app with ./scripts/build.sh first.\n' >&2
-  exit 1
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+export PATH="$HOME/.local/bin:$PATH"
+if ! command -v blood >/dev/null 2>&1; then
+  export PATH="$HOME/.local/bin:$PATH"
 fi
-BUILT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
-if [ "$BUILT_VERSION" != "$APP_VERSION" ]; then
-  printf 'The app version does not match VERSION. Rebuild before packaging.\n' >&2
-  exit 1
-fi
-codesign --verify --deep --strict "$APP"
-ARCHIVE="Display-Mini-v${APP_VERSION}-macOS-arm64.zip"
-ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$ARCHIVE"
-cd dist
-shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
-printf 'Packaged %s and %s.sha256\n' "$ARCHIVE" "$ARCHIVE"
+blood test
+blood check
+blood lint
+blood build --release -o app
+APP="$ROOT/dist/Display Mini.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
+cp "$ROOT/app" "$APP/Contents/MacOS/DisplayMini"
+cp "$ROOT/vendor/m1ddc" "$APP/Contents/Helpers/m1ddc"
+chmod +x "$APP/Contents/MacOS/DisplayMini" "$APP/Contents/Helpers/m1ddc"
+cp "$ROOT/resources/Info.plist" "$APP/Contents/Info.plist"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+cp "$ROOT/vendor/m1ddc-LICENSE.txt" "$APP/Contents/Resources/m1ddc-LICENSE.txt"
+cp "$ROOT/vendor/m1ddc-SOURCE.txt" "$APP/Contents/Resources/m1ddc-SOURCE.txt"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/Display-Mini-LICENSE.txt"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+codesign --force --sign - --timestamp=none "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
+echo "Packaged: $APP"

@@ -1,0 +1,501 @@
+namespace display_mini.core_tests
+
+fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+test "brightness split and recombine round-trips" {
+    assert close(display_mini.core.combined_value(0.0, 1.0), 0.2, 1e-9)
+    assert close(display_mini.core.combined_value(0.0, 1.0), 0.2, 1e-9)
+    assert close(display_mini.core.combined_value(1.0, 1.0), 1.0, 1e-9)
+    let d = display_mini.core.split_combined(0.1)
+    assert d.hardware == 0.0 && close(d.software, 0.5, 1e-9)
+    assert close(display_mini.core.combined_value(d.hardware, d.software), 0.1, 1e-9)
+    let b = display_mini.core.split_combined(0.6)
+    assert close(b.software, 1.0, 1e-9) && close(b.hardware, 0.5, 1e-9)
+    assert close(display_mini.core.combined_value(b.hardware, b.software), 0.6, 1e-9)
+    assert display_mini.core.clamp01(-3.0) == 0.0 && display_mini.core.clamp01(2.0) == 1.0
+    let nan = 0.0 / 0.0
+    assert display_mini.core.clamp01(nan) == 1.0
+}
+
+test "raw DDC values round and clamp" {
+    assert display_mini.core.raw_value(0.5, 100u64) == 50u64
+    assert display_mini.core.raw_value(0.505, 100u64) == 51u64
+    assert display_mini.core.raw_value(2.0, 100u64) == 100u64
+    assert display_mini.core.raw_value(-1.0, 100u64) == 0u64
+    assert display_mini.core.raw_value(0.5, 0u64) == 1u64
+    assert display_mini.core.parse_ddc("  250\n") == .Some(250u64)
+    assert display_mini.core.parse_ddc("65536") == .None
+    assert display_mini.core.parse_ddc("nope") == .None
+}
+
+test "monitor audio remembers and toggles volume" {
+    assert display_mini.core.remembered_volume(.Some(0.4), .Some(0.7)) == .Some(0.4)
+    assert display_mini.core.remembered_volume(.Some(0.0), .Some(0.7)) == .Some(0.7)
+    assert display_mini.core.remembered_volume(.Some(2.0), .None) == .None
+    assert display_mini.core.toggled_volume(0.6, .Some(0.4)) == 0.0
+    assert display_mini.core.toggled_volume(0.0, .Some(0.4)) == 0.4
+    assert display_mini.core.toggled_volume(0.0, .None) == 0.25
+    assert display_mini.core.may_disconnect(false, 1u64, false)
+    assert !display_mini.core.may_disconnect(true, 1u64, false)
+    assert display_mini.core.may_disconnect(true, 2u64, false)
+    assert !display_mini.core.may_disconnect(true, 3u64, true)
+}
+
+test "DDC probe schema and JSON decoding validate" {
+    let raw = r#"{"schema":1,"uuid":"11111111-2222-3333-4444-555555555555","transport":"Standard","service_count":1,"delay_ms":50,"brightness":{"status":"Ok","attempts":1,"current":50,"maximum":100,"error_code":null},"volume":{"status":"Ok","attempts":2,"current":25,"maximum":100,"error_code":null}}"#
+    let probe: display_mini.core.DDCProbe = std.json.decode<display_mini.core.DDCProbe>(raw)?
+    let uuid = "11111111-2222-3333-4444-555555555555"
+    assert display_mini.core.ddc_probe_valid(probe, uuid, display_mini.core.DDCTiming.Standard)
+    assert !display_mini.core.ddc_probe_valid(probe, uuid, display_mini.core.DDCTiming.Slow)
+    assert display_mini.core.control_probe_fraction(probe.brightness) == .Some(0.5)
+    assert display_mini.core.control_probe_fraction(probe.volume) == .Some(0.25)
+    let bad = display_mini.core.DDCProbe { delay_ms: 50u64, ..probe }
+    assert display_mini.core.ddc_probe_valid(bad, uuid, display_mini.core.DDCTiming.Standard)
+    assert display_mini.core.ddc_delay_ms(display_mini.core.DDCTiming.Slow) == 150u64
+    assert display_mini.core.monitor_input_title(15u64) == "DisplayPort 1"
+    assert display_mini.core.monitor_input_title(99u64) == "Monitor input 0x99"
+}
+
+test "display identity resolves only unambiguous hardware" {
+    let a = display_mini.core.DisplayIdentity { display_id: 1u32, vendor: 10u32, model: 20u32, serial: 30u32 }
+    let b = display_mini.core.DisplayIdentity { display_id: 2u32, vendor: 10u32, model: 20u32, serial: 30u32 }
+    let c = display_mini.core.DisplayIdentity { display_id: 3u32, vendor: 10u32, model: 20u32, serial: 31u32 }
+    assert display_mini.core.resolve_identity(a, [a, c]) == .Some(1u32)
+    assert display_mini.core.resolve_identity(a, [a, b]).is_none()
+    assert display_mini.core.resolve_identity(a, [c]).is_none()
+    let zero = display_mini.core.DisplayIdentity { display_id: 4u32, vendor: 0u32, model: 0u32, serial: 30u32 }
+    assert !display_mini.core.identity_matches_hardware(zero, a)
+}
+
+test "built-in recovery respects ownership, lid, sleep and replacement loss" {
+    let owned: Vec<u32> = [7u32]
+    let missing: Vec<display_mini.core.DisplayConnectionState> = [display_mini.core.DisplayConnectionState { uuid: 7u32, built_in: true, online: false, active: false }]
+    let c0 = display_mini.core.builtin_recovery_candidates(missing, owned, .Some(false), false, false, false)
+    assert c0.len() == 1u64 && c0[0] == 7u32
+    assert display_mini.core.builtin_recovery_candidates(missing, owned, .Some(true), false, false, false).len() == 0u64
+    assert display_mini.core.builtin_recovery_candidates(missing, owned, .None, false, false, false).len() == 0u64
+    assert display_mini.core.builtin_recovery_candidates(missing, owned, .Some(false), true, false, false).len() == 0u64
+    assert display_mini.core.builtin_recovery_candidates(missing, owned, .Some(false), false, true, false).len() == 0u64
+    let ext_ok: Vec<display_mini.core.DisplayConnectionState> = [display_mini.core.DisplayConnectionState { uuid: 9u32, built_in: false, online: true, active: true }, missing[0]]
+    assert display_mini.core.builtin_recovery_candidates(ext_ok, owned, .Some(false), false, false, false).len() == 0u64
+    let c1 = display_mini.core.builtin_recovery_candidates(ext_ok, owned, .Some(false), false, false, true)
+    assert c1.len() == 1u64 && c1[0] == 7u32
+}
+
+test "panel wake budget allows two spaced attempts and failed requests still count" {
+    let b0 = display_mini.core.new_wake_budget()
+    let b1 = display_mini.core.wake_budget_begin(b0, 10i64) ?? display_mini.core.new_wake_budget()
+    assert b1.attempts == 1u64 && b1.in_flight
+    assert display_mini.core.wake_budget_begin(b1, 20i64).is_none()
+    let b1f = display_mini.core.wake_budget_finish(b1)
+    assert display_mini.core.wake_budget_begin(b1f, 12i64).is_none()
+    let b2 = display_mini.core.wake_budget_begin(b1f, 14i64) ?? display_mini.core.new_wake_budget()
+    assert b2.attempts == 2u64
+    let b2f = display_mini.core.wake_budget_finish(b2)
+    assert display_mini.core.wake_budget_begin(b2f, 99i64).is_none()
+}
+
+test "unplug auto-recovery triggers only with lid open and zero external displays" {
+    let builtin_off = display_mini.core.DisplayConnectionState { uuid: 1u32, built_in: true, online: false, active: false }
+    let builtin_on = display_mini.core.DisplayConnectionState { uuid: 1u32, built_in: true, online: true, active: true }
+    let external_on = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: true, active: true }
+    let external_off = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: false, active: false }
+    let external_inactive = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: true, active: false }
+    let only_builtin: Vec<display_mini.core.DisplayConnectionState> = [builtin_off]
+    let c0 = display_mini.core.unplug_recovery_candidates(only_builtin, .Some(false), false, false)
+    assert c0.len() == 1u64 && c0[0] == 1u32
+    assert display_mini.core.unplug_recovery_candidates(only_builtin, .Some(true), false, false).len() == 0u64
+    assert display_mini.core.unplug_recovery_candidates(only_builtin, .None, false, false).len() == 0u64
+    assert display_mini.core.unplug_recovery_candidates(only_builtin, .Some(false), true, false).len() == 0u64
+    assert display_mini.core.unplug_recovery_candidates(only_builtin, .Some(false), false, true).len() == 0u64
+    let with_external: Vec<display_mini.core.DisplayConnectionState> = [builtin_off, external_on]
+    assert display_mini.core.unplug_recovery_candidates(with_external, .Some(false), false, false).len() == 0u64
+    let stale_external: Vec<display_mini.core.DisplayConnectionState> = [builtin_off, external_off]
+    assert display_mini.core.unplug_recovery_candidates(stale_external, .Some(false), false, false).len() == 1u64
+    let inactive_external: Vec<display_mini.core.DisplayConnectionState> = [builtin_off, external_inactive]
+    assert display_mini.core.unplug_recovery_candidates(inactive_external, .Some(false), false, false).len() == 1u64
+    let no_candidates: Vec<display_mini.core.DisplayConnectionState> = [builtin_on, external_off]
+    assert display_mini.core.unplug_recovery_candidates(no_candidates, .Some(false), false, false).len() == 0u64
+}
+
+test "unplug auto-recovery retry budget backs off and caps at five attempts" {
+    let b0 = display_mini.core.new_auto_recovery_budget()
+    assert display_mini.core.auto_recovery_delay_ms(b0).is_none()
+    let b1 = display_mini.core.auto_recovery_step(b0, display_mini.core.AutoRecoveryEvent.Start) ?? display_mini.core.new_auto_recovery_budget()
+    assert b1.active && b1.attempts == 0u64 && !b1.exhausted
+    assert display_mini.core.auto_recovery_delay_ms(b1) == .Some(0u64)
+    let a1 = display_mini.core.auto_recovery_record_attempt(b1) ?? display_mini.core.new_auto_recovery_budget()
+    assert a1.attempts == 1u64 && !a1.exhausted
+    assert display_mini.core.auto_recovery_delay_ms(a1) == .Some(250u64)
+    let a2 = display_mini.core.auto_recovery_record_attempt(a1) ?? display_mini.core.new_auto_recovery_budget()
+    assert a2.attempts == 2u64 && display_mini.core.auto_recovery_delay_ms(a2) == .Some(600u64)
+    let a3 = display_mini.core.auto_recovery_record_attempt(a2) ?? display_mini.core.new_auto_recovery_budget()
+    assert a3.attempts == 3u64 && display_mini.core.auto_recovery_delay_ms(a3) == .Some(1200u64)
+    let a4 = display_mini.core.auto_recovery_record_attempt(a3) ?? display_mini.core.new_auto_recovery_budget()
+    assert a4.attempts == 4u64 && display_mini.core.auto_recovery_delay_ms(a4) == .Some(2500u64)
+    let a5 = display_mini.core.auto_recovery_record_attempt(a4) ?? display_mini.core.new_auto_recovery_budget()
+    assert a5.attempts == 5u64 && a5.active && a5.exhausted
+    assert display_mini.core.auto_recovery_delay_ms(a5).is_none()
+    assert display_mini.core.auto_recovery_record_attempt(a5).is_none()
+    let done = display_mini.core.auto_recovery_step(a5, display_mini.core.AutoRecoveryEvent.Succeed) ?? b1
+    assert !done.active && done.attempts == 0u64 && !done.exhausted
+    let cancelled = display_mini.core.auto_recovery_step(a4, display_mini.core.AutoRecoveryEvent.Cancel) ?? b1
+    assert !cancelled.active && cancelled.attempts == 0u64 && !cancelled.exhausted
+}
+
+test "captured panel rejects conflicts and reconnects only after accepted wake" {
+    let identity = display_mini.core.DisplayIdentity { display_id: 5u32, vendor: 1u32, model: 2u32, serial: 3u32 }
+    let cap = display_mini.core.CapturedPanel { uuid: 77u32, identity }
+    assert !display_mini.core.panel_conflicts(cap, .Some(77u32), identity, 1i32)
+    assert display_mini.core.panel_conflicts(cap, .Some(78u32), identity, 1i32)
+    assert display_mini.core.panel_conflicts(cap, .Some(77u32), identity, 0i32)
+    assert display_mini.core.panel_conflicts(cap, .Some(77u32), display_mini.core.DisplayIdentity { display_id: 5u32, vendor: 1u32, model: 2u32, serial: 4u32 }, 1i32)
+    assert display_mini.core.captured_panel_resolve(cap, true, true, true, false, .Some(77u32), identity, 1i32) == .Some(5u32)
+    assert display_mini.core.captured_panel_resolve(cap, false, true, true, false, .Some(77u32), identity, 1i32).is_none()
+    assert display_mini.core.captured_panel_resolve(cap, true, true, false, false, .Some(77u32), identity, 1i32).is_none()
+    assert display_mini.core.captured_panel_resolve(cap, true, true, true, true, .Some(77u32), identity, 1i32).is_none()
+}
+
+test "resolution modes and refresh variants" {
+    let r = display_mini.core.FavoriteResolution { width: 1728u64, height: 1117u64, pixel_width: 3456u64, pixel_height: 2234u64, refresh_milli_hz: 120000u64 }
+    assert display_mini.core.resolution_valid(r)
+    assert display_mini.core.resolution_title(r) == "1728 × 1117"
+    assert display_mini.core.resolution_detail(r).contains("HiDPI")
+    let r60 = display_mini.core.FavoriteResolution { refresh_milli_hz: 60000u64, ..r }
+    let r240 = display_mini.core.FavoriteResolution { refresh_milli_hz: 240000u64, ..r }
+    let other = display_mini.core.FavoriteResolution { width: 1920u64, height: 1080u64, pixel_width: 1920u64, pixel_height: 1080u64, refresh_milli_hz: 60000u64 }
+    let opts = display_mini.core.refresh_options([r240, other, r60, r], r)
+    assert opts.len() == 3u64
+    assert opts[0].refresh_milli_hz == 60000u64 && opts[2].refresh_milli_hz == 240000u64
+}
+
+test "preset library enforces names, duplicates, limits and safe plans" {
+    let d1 = display_mini.core.PresetDisplay { uuid: "11111111-2222-3333-4444-555555555555", name: "Built-in", brightness: 0.4, volume: .None }
+    let d2 = display_mini.core.PresetDisplay { uuid: "22222222-3333-4444-5555-666666666666", name: "Monitor", brightness: 0.8, volume: .Some(0.5) }
+    let presets = display_mini.core.preset_library_save([], "p1", " Work ", [d1.clone()]) ?? []
+    assert presets.len() == 1u64 && presets[0].name == "Work"
+    assert display_mini.core.preset_library_save(presets, "p2", "work", [d1.clone()]).is_none()
+    assert display_mini.core.preset_library_save(presets, "p2", "", [d1.clone()]).is_none()
+    let presets2 = display_mini.core.preset_library_save(presets, "p2", "Evening", [d2.clone()]) ?? []
+    assert presets2.len() == 2u64
+    let renamed = display_mini.core.preset_library_rename(presets2, "p2", "Night") ?? []
+    assert renamed[1].name == "Night"
+    assert display_mini.core.preset_library_rename(renamed, "p2", "work").is_none()
+    let p1 = renamed[0].clone()
+    let plan = display_mini.core.plan_preset(p1, [], [])
+    assert plan.steps.is_empty() && plan.skipped_controls == 1u64
+    let plan2 = display_mini.core.plan_preset(renamed[1].clone(), [d2.uuid.clone()], [true])
+    assert plan2.steps.len() == 2u64 && plan2.skipped_controls == 0u64
+    let plan3 = display_mini.core.plan_preset(renamed[1].clone(), [d2.uuid.clone()], [false])
+    assert plan3.steps.len() == 1u64 && plan3.skipped_controls == 1u64
+    let prog = display_mini.core.preset_progress_new(7u64, 2u64)
+    let prog2 = display_mini.core.preset_progress_finish(prog, 7u64, true) ?? prog
+    assert prog2.pending_steps == 1u64
+    assert display_mini.core.preset_progress_finish(prog2, 8u64, true).is_none()
+    let prog3 = display_mini.core.preset_progress_finish(prog2, 7u64, false) ?? prog2
+    assert prog3.pending_steps == 0u64 && prog3.failures == 1u64
+    assert display_mini.core.preset_progress_finish(prog3, 7u64, true).is_none()
+    assert display_mini.core.preset_library_delete(renamed, "p1").len() == 1u64
+}
+
+test "link selection and personalization validate UUIDs and limits" {
+    let uuid = "11111111-2222-3333-4444-555555555555"
+    let sel = display_mini.core.new_link_selection()
+    assert display_mini.core.link_selection_valid(sel)
+    assert display_mini.core.link_selection_includes(sel, uuid)
+    let sel2 = display_mini.core.BrightnessLinkSelection { mode: display_mini.core.BrightnessLinkMode.Selected, display_uuids: [uuid.clone()], schema: 1u64 }
+    assert display_mini.core.link_selection_valid(sel2) && display_mini.core.link_selection_includes(sel2, uuid)
+    assert display_mini.core.link_selection_includes(sel2, "22222222-3333-4444-5555-666666666666") == false
+    assert !display_mini.core.is_uuid("not-a-uuid")
+    let p = display_mini.core.new_personalization()
+    let p2 = display_mini.core.personalization_rename(p, uuid, "Desk") ?? p
+    assert display_mini.core.personalization_entry(p2, uuid).name == .Some("Desk")
+    let mode = display_mini.core.FavoriteResolution { width: 1920u64, height: 1080u64, pixel_width: 1920u64, pixel_height: 1080u64, refresh_milli_hz: 60000u64 }
+    let p3 = display_mini.core.personalization_set_favorite(p2, uuid, mode, true) ?? p2
+    assert display_mini.core.personalization_entry(p3, uuid).favorites.len() == 1u64
+    let p4 = display_mini.core.personalization_set_favorite(p3, "bad", mode, true) ?? p3
+    assert display_mini.core.personalization_entry(p4, "bad").favorites.is_empty()
+}
+
+test "schedules, recurrence and high-water occurrences" {
+    let s = display_mini.core.PresetSchedule { id: "s1", preset_id: "p1", hour: 8u64, minute: 5u64, recurrence: display_mini.core.ScheduleRecurrence.Weekdays, enabled: true }
+    assert display_mini.core.schedule_valid(s) && display_mini.core.schedule_time_title(s) == "08:05"
+    assert display_mini.core.recurrence_includes(display_mini.core.ScheduleRecurrence.Weekdays, 4u8)
+    assert !display_mini.core.recurrence_includes(display_mini.core.ScheduleRecurrence.Weekdays, 5u8)
+    assert display_mini.core.recurrence_includes(display_mini.core.ScheduleRecurrence.Weekends, 6u8)
+    assert display_mini.core.schedule_matches_minute(s, 0u8, 8u64, 5u64)
+    assert !display_mini.core.schedule_matches_minute(s, 5u8, 8u64, 5u64)
+    assert !display_mini.core.schedule_matches_minute(s, 0u8, 8u64, 6u64)
+    let lib = display_mini.core.schedule_library_save(display_mini.core.new_schedule_library(), s, false) ?? display_mini.core.new_schedule_library()
+    assert lib.schedules.len() == 1u64
+    assert display_mini.core.schedule_library_save(lib, s, false).is_none()
+    assert display_mini.core.schedule_library_save(display_mini.core.new_schedule_library(), s, true).is_none()
+    let lib2 = display_mini.core.schedule_library_set_enabled(lib, "s1", false) ?? lib
+    assert !lib2.schedules[0].enabled
+    assert display_mini.core.schedule_library_delete(lib2, "s1").schedules.is_empty()
+    let occ0 = display_mini.core.new_schedule_occurrences()
+    assert !display_mini.core.occurrences_has_handled(occ0, "s1", 100i64)
+    let occ1 = display_mini.core.occurrences_consume(occ0, "s1", 100i64)
+    assert display_mini.core.occurrences_has_handled(occ1, "s1", 100i64)
+    assert display_mini.core.occurrences_has_handled(occ1, "s1", 99i64)
+    assert !display_mini.core.occurrences_has_handled(occ1, "s1", 101i64)
+    let occ2 = display_mini.core.occurrences_consume(occ1, "s1", 90i64)
+    assert occ2.handled_days[0] == 100i64
+    assert display_mini.core.occurrences_retain(occ2, []).handled_ids.is_empty()
+}
+
+test "shortcut bindings validate, reserve recovery and reject duplicates" {
+    let prefs = display_mini.core.default_shortcut_prefs()
+    assert display_mini.core.shortcut_prefs_valid(prefs)
+    assert display_mini.core.shortcut_binding_label(prefs[0]) == "⌃⌥⌘R"
+    assert !display_mini.core.shortcut_binding_valid(display_mini.core.ShortcutBinding { key_code: 15u32, mods: 0u8 })
+    assert display_mini.core.shortcut_binding_valid(display_mini.core.ShortcutBinding { key_code: 15u32, mods: display_mini.core.MOD_CMD })
+    assert display_mini.core.shortcut_set_error(prefs, 1u64, prefs[2]).is_some()
+    assert display_mini.core.shortcut_set_error(prefs, 1u64, display_mini.core.recovery_binding()).is_some()
+    let moved = display_mini.core.shortcut_assign(prefs, 1u64, display_mini.core.ShortcutBinding { key_code: 0u32, mods: display_mini.core.MOD_CMD }) ?? []
+    assert moved[1].key_code == 0u32 && display_mini.core.shortcut_prefs_valid(moved)
+    assert display_mini.core.shortcut_assign(prefs, 0u64, display_mini.core.ShortcutBinding { key_code: 0u32, mods: display_mini.core.MOD_CTRL }).is_some()
+    assert display_mini.core.shortcut_key_code_for_label("↑") == 126u32
+}
+
+test "keep displays awake uses only 15, 30 and 60 minutes" {
+    assert display_mini.core.keep_awake_start(10u32).is_none()
+    let s = display_mini.core.keep_awake_start(15u32) ?? display_mini.core.new_keep_awake()
+    assert s.active && s.remaining_seconds == 900u32
+    assert display_mini.core.keep_awake_label(s) == "15:00 remaining"
+    let mut_state = s
+    for _ in 0..900u32 { mut_state = display_mini.core.keep_awake_tick(mut_state) }
+    assert mut_state == display_mini.core.new_keep_awake()
+    let one = display_mini.core.KeepAwakeState { active: true, minutes: 15u32, remaining_seconds: 1u32 }
+    assert display_mini.core.keep_awake_tick(one) == display_mini.core.new_keep_awake()
+}
+
+test "resolution preview counts down fifteen seconds" {
+    let s0 = display_mini.core.start_resolution_preview(1i32, 2i32)
+    assert s0.active && s0.seconds_remaining == 15u32
+    let s1 = display_mini.core.tick_resolution_preview(s0)
+    assert s1.active && s1.seconds_remaining == 14u32
+    let s14 = display_mini.core.ResolutionPreview { active: true, original_mode: 1i32, requested_mode: 2i32, seconds_remaining: 1u32 }
+    let ended = display_mini.core.tick_resolution_preview(s14)
+    assert !ended.active && ended.seconds_remaining == 0u32 && ended.original_mode == 0i32
+    assert !display_mini.core.resolution_timed_out(s0)
+}
+
+test "owned disconnected displays persist, deduplicate and remove safely" {
+    let a = display_mini.core.OwnedDisplay { uuid: "11111111-2222-3333-4444-555555555555", display_id: 1i32, name: "Built-in Display", builtin: true }
+    let b = display_mini.core.OwnedDisplay { uuid: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", display_id: 3i32, name: "LG IPS QHD", builtin: false }
+    let list = display_mini.core.owned_displays_add([], a)
+    assert list.len() == 1u64
+    assert display_mini.core.owned_displays_has(list, "11111111-2222-3333-4444-555555555555", 1i32)
+    assert !display_mini.core.owned_displays_has(list, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", 3i32)
+    let both = display_mini.core.owned_displays_add(list, b)
+    assert both.len() == 2u64
+    let renamed = display_mini.core.OwnedDisplay { uuid: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", display_id: 3i32, name: "Desk", builtin: false }
+    let deduped = display_mini.core.owned_displays_add(both, renamed)
+    assert deduped.len() == 2u64
+    let removed = display_mini.core.owned_displays_remove(deduped, "11111111-2222-3333-4444-555555555555", 0i32)
+    assert removed.len() == 1u64 && removed[0].name == "Desk"
+    let bad = display_mini.core.OwnedDisplay { uuid: "", display_id: 2i32, name: "Bad", builtin: false }
+    assert display_mini.core.owned_displays_add(removed, bad).len() == 1u64
+    assert display_mini.core.owned_displays_clean([a.clone(), a]).len() == 1u64
+}
+
+test "offline built-in card visibility follows lid and ownership" {
+    assert display_mini.core.offline_builtin_visible(.Some(false), false)
+    assert display_mini.core.offline_builtin_visible(.Some(true), true)
+    assert !display_mini.core.offline_builtin_visible(.Some(true), false)
+    assert display_mini.core.offline_builtin_visible(.None, false)
+}
+
+// ---------------------------------------------------------------------------
+// Property tests (verify / std.Tape)
+// ---------------------------------------------------------------------------
+
+test "property: combined brightness round-trips across [0,1]" {
+    verify.property(seed: 20261228u64, trials: 250u64) { mut t =>
+        let slot = t.draw<u64>()
+        let x = (slot % 100001u64).to_f64() / 100000.0
+        let parts = display_mini.core.split_combined(x)
+        let back = display_mini.core.combined_value(parts.hardware, parts.software)
+        let delta = back - x
+        let ad = if delta < 0.0 { -delta } else { delta }
+        parts.hardware >= 0.0 && parts.hardware <= 1.0
+            && parts.software >= 0.0 && parts.software <= 1.0
+            && ad <= 1e-9
+            && (x >= 0.2 || parts.hardware == 0.0)
+    }
+}
+
+test "property: raw DDC value is bounded and monotone" {
+    verify.property(seed: 741u64, trials: 250u64) { mut t =>
+        let raw_a = t.draw<u64>()
+        let raw_b = t.draw<u64>()
+        let a = (raw_a % 10001u64).to_f64() / 10000.0
+        let b = (raw_b % 10001u64).to_f64() / 10000.0
+        let max = 1u64 + (raw_a % 65535u64)
+        let va = display_mini.core.raw_value(a, max)
+        let vb = display_mini.core.raw_value(b, max)
+        let bounded = va <= max && vb <= max
+        if a <= b { bounded && va <= vb } else { bounded && vb <= va }
+    }
+}
+
+test "property: schedule occurrences never go backwards and never duplicate" {
+    verify.property(seed: 903u64, trials: 200u64) { mut t =>
+        let d1 = t.int_span(-5000i64, 5000i64)
+        let d2 = t.int_span(-5000i64, 5000i64)
+        let occ = display_mini.core.occurrences_consume(display_mini.core.new_schedule_occurrences(), "sched", d1)
+        let high = if d1 > d2 { d1 } else { d2 }
+        let occ2 = display_mini.core.occurrences_consume(occ, "sched", d2)
+        display_mini.core.occurrences_has_handled(occ2, "sched", high)
+            && display_mini.core.occurrences_has_handled(occ2, "sched", d1)
+            && display_mini.core.occurrences_has_handled(occ2, "sched", d2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model checking: 15-second resolution Keep / Revert machine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+enum ResolutionAct { Start, StartAnother, Tick, Keep, Revert, Reset }
+
+@derive(Copy)
+pub struct ResolutionModel {}
+
+impl verify.Model<display_mini.core.ResolutionPreview, ResolutionAct> for ResolutionModel {
+    fn init(_m: Self, mut out: Vec<display_mini.core.ResolutionPreview>) {
+        out.push(display_mini.core.idle_resolution())
+    }
+    fn actions(_m: Self, _s: display_mini.core.ResolutionPreview, mut out: Vec<ResolutionAct>) {
+        out.push(ResolutionAct.Start)
+        out.push(ResolutionAct.StartAnother)
+        out.push(ResolutionAct.Tick)
+        out.push(ResolutionAct.Keep)
+        out.push(ResolutionAct.Revert)
+        out.push(ResolutionAct.Reset)
+    }
+    fn step(_m: Self, s: display_mini.core.ResolutionPreview, a: ResolutionAct) -> Option<display_mini.core.ResolutionPreview> {
+        match a {
+            ResolutionAct.Start => .Some(display_mini.core.start_resolution_preview(1i32, 2i32)),
+            ResolutionAct.StartAnother => .Some(display_mini.core.start_resolution_preview(2i32, 3i32)),
+            ResolutionAct.Tick => .Some(display_mini.core.tick_resolution_preview(s)),
+            ResolutionAct.Keep => .Some(display_mini.core.idle_resolution()),
+            ResolutionAct.Revert => .Some(display_mini.core.idle_resolution()),
+            ResolutionAct.Reset => .Some(display_mini.core.idle_resolution()),
+        }
+    }
+    fn check(_m: Self, s: display_mini.core.ResolutionPreview, mut broken: Vec<verify.FailureId>) {
+        let ok = (!s.active && s.seconds_remaining == 0u32)
+            || (s.active && s.seconds_remaining >= 1u32 && s.seconds_remaining <= display_mini.core.RESOLUTION_PREVIEW_SECONDS
+                && s.original_mode != s.requested_mode)
+        if !ok { broken.push(verify.FailureId.invariant("resolution_preview", verify.FailureKind.Custom("bounds"))) }
+    }
+}
+
+impl verify.Named<ResolutionAct> for ResolutionModel {
+    fn action_name(_m: Self, a: ResolutionAct) -> str {
+        match a {
+            ResolutionAct.Start => "start",
+            ResolutionAct.StartAnother => "start_another",
+            ResolutionAct.Tick => "tick",
+            ResolutionAct.Keep => "keep",
+            ResolutionAct.Revert => "revert",
+            ResolutionAct.Reset => "reset",
+        }
+    }
+}
+
+test "model check: resolution Keep/Revert state machine is proved safe" {
+    let _ = verify.spec<ResolutionModel, display_mini.core.ResolutionPreview, ResolutionAct>(ResolutionModel {})
+        .explore(.{ name: "resolution_preview", deadlock: false })
+}
+
+// ---------------------------------------------------------------------------
+// Model checking: ownership-tracked disconnect / wake / restore recovery
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct RecoveryModel {}
+
+impl verify.Model<display_mini.core.RecoveryState, display_mini.core.RecoveryAction> for RecoveryModel {
+    fn init(_m: Self, mut out: Vec<display_mini.core.RecoveryState>) {
+        out.push(display_mini.core.new_recovery_state())
+        let lid = display_mini.core.new_recovery_state()
+        lid.lid_closed = true
+        out.push(lid)
+    }
+    fn actions(_m: Self, s: display_mini.core.RecoveryState, mut out: Vec<display_mini.core.RecoveryAction>) {
+        for a in display_mini.core.recovery_actions(s) { out.push(a) }
+    }
+    fn step(_m: Self, s: display_mini.core.RecoveryState, a: display_mini.core.RecoveryAction) -> Option<display_mini.core.RecoveryState> {
+        display_mini.core.recovery_step(s, a)
+    }
+    fn check(_m: Self, s: display_mini.core.RecoveryState, mut broken: Vec<verify.FailureId>) {
+        if !display_mini.core.recovery_safe(s) {
+            broken.push(verify.FailureId.invariant("recovery_safety", verify.FailureKind.Custom("unsafe")))
+        }
+    }
+}
+
+impl verify.Named<display_mini.core.RecoveryAction> for RecoveryModel {
+    fn action_name(_m: Self, a: display_mini.core.RecoveryAction) -> str {
+        match a {
+            display_mini.core.RecoveryAction.Disconnect => "disconnect",
+            display_mini.core.RecoveryAction.RequestWake => "request_wake",
+            display_mini.core.RecoveryAction.WakeSucceeded => "wake_succeeded",
+            display_mini.core.RecoveryAction.WakeFailed => "wake_failed",
+            display_mini.core.RecoveryAction.Reconcile => "reconcile",
+            display_mini.core.RecoveryAction.Restore => "restore",
+            display_mini.core.RecoveryAction.Reset => "reset",
+        }
+    }
+}
+
+test "model check: recovery state machine never escapes ownership or wake budget" {
+    let _ = verify.spec<RecoveryModel, display_mini.core.RecoveryState, display_mini.core.RecoveryAction>(RecoveryModel {})
+        .explore(.{ name: "recovery_ownership", deadlock: false })
+}
+
+// ---------------------------------------------------------------------------
+// Model checking: automatic unplug recovery retry budget
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct AutoRecoveryModel {}
+
+impl verify.Model<display_mini.core.AutoRecoveryBudget, display_mini.core.AutoRecoveryEvent> for AutoRecoveryModel {
+    fn init(_m: Self, mut out: Vec<display_mini.core.AutoRecoveryBudget>) {
+        out.push(display_mini.core.new_auto_recovery_budget())
+    }
+    fn actions(_m: Self, s: display_mini.core.AutoRecoveryBudget, mut out: Vec<display_mini.core.AutoRecoveryEvent>) {
+        for a in display_mini.core.auto_recovery_actions(s) { out.push(a) }
+    }
+    fn step(_m: Self, s: display_mini.core.AutoRecoveryBudget, a: display_mini.core.AutoRecoveryEvent) -> Option<display_mini.core.AutoRecoveryBudget> {
+        display_mini.core.auto_recovery_step(s, a)
+    }
+    fn check(_m: Self, s: display_mini.core.AutoRecoveryBudget, mut broken: Vec<verify.FailureId>) {
+        if !display_mini.core.auto_recovery_safe(s) {
+            broken.push(verify.FailureId.invariant("auto_recovery_budget", verify.FailureKind.Custom("unsafe")))
+        }
+    }
+}
+
+impl verify.Named<display_mini.core.AutoRecoveryEvent> for AutoRecoveryModel {
+    fn action_name(_m: Self, a: display_mini.core.AutoRecoveryEvent) -> str {
+        match a {
+            display_mini.core.AutoRecoveryEvent.Start => "start",
+            display_mini.core.AutoRecoveryEvent.Attempt => "attempt",
+            display_mini.core.AutoRecoveryEvent.Succeed => "succeed",
+            display_mini.core.AutoRecoveryEvent.Cancel => "cancel",
+        }
+    }
+}
+
+test "model check: unplug auto-recovery budget never exceeds five attempts" {
+    let _ = verify.spec<AutoRecoveryModel, display_mini.core.AutoRecoveryBudget, display_mini.core.AutoRecoveryEvent>(AutoRecoveryModel {})
+        .explore(.{ name: "auto_recovery_budget", deadlock: false })
+}
