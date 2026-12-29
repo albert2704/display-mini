@@ -70,6 +70,7 @@ struct DisplayRow {
     name: str
     system_name: str
     builtin: bool
+    virtual_display: bool
     online: bool
     active: bool
     brightness: f64
@@ -227,6 +228,10 @@ fn recovery_lid_option() -> Option<bool> needs { display_mini.bridge.MacBridge }
     if lid == 1i32 { .Some(true) } else if lid == 0i32 { .Some(false) } else { .None }
 }
 
+fn recovery_sleeping() -> bool needs { display_mini.bridge.MacBridge } {
+    display_mini.bridge.MacBridge.display_bridge_recovery_sleeping() == 1i32
+}
+
 fn recovery_states(s: AppState) -> Vec<display_mini.core.DisplayConnectionState> {
     let states: Vec<display_mini.core.DisplayConnectionState> = []
     for d in s.displays {
@@ -236,6 +241,7 @@ fn recovery_states(s: AppState) -> Vec<display_mini.core.DisplayConnectionState>
             built_in: d.builtin,
             online: d.online,
             active: d.active,
+            virtual_display: d.virtual_display,
         })
     }
     states
@@ -264,12 +270,13 @@ fn auto_recovery_result_label(rc: i32) -> str {
         return "wake-error-${code}"
     }
     if rc == -3i32 { return "lid-closed" }
+    if rc == -4i32 { return "display-asleep" }
     "bridge-error-${rc}"
 }
 
 fn evaluate_auto_recovery(mut s: AppState, now_ms: i64, reason: str) needs { display_mini.bridge.MacBridge } {
     let states = recovery_states(s)
-    let candidates = display_mini.core.unplug_recovery_candidates(states, recovery_lid_option(), false, false)
+    let candidates = display_mini.core.unplug_recovery_candidates(states, recovery_lid_option(), recovery_sleeping(), false)
     if candidates.len() == 0u64 {
         if s.auto_recovery.active {
             let target = s.auto_recovery_target
@@ -303,11 +310,16 @@ fn evaluate_auto_recovery(mut s: AppState, now_ms: i64, reason: str) needs { dis
 fn poll_auto_recovery(mut s: AppState) needs { display_mini.bridge.MacBridge } {
     if !s.auto_recovery.active { return }
     let now_ms = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
+    if recovery_sleeping() {
+        recovery_log("paused reason=display-asleep")
+        reset_auto_recovery(mut s)
+        return
+    }
     if s.auto_recovery.exhausted {
         if s.auto_recovery_watchdog_at_ms > 0i64 && now_ms >= s.auto_recovery_watchdog_at_ms {
             refresh_displays(mut s)
             let states = recovery_states(s)
-            let candidates = display_mini.core.unplug_recovery_candidates(states, recovery_lid_option(), false, false)
+            let candidates = display_mini.core.unplug_recovery_candidates(states, recovery_lid_option(), recovery_sleeping(), false)
             if candidates.len() == 0u64 {
                 evaluate_auto_recovery(mut s, now_ms, "slow-watchdog")
                 return
@@ -347,6 +359,7 @@ fn poll_auto_recovery(mut s: AppState) needs { display_mini.bridge.MacBridge } {
     let step_start = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
     let rc = display_mini.bridge.MacBridge.display_bridge_auto_recovery_step(target, if target_builtin { 1i32 } else { 0i32 })
     let wake_rc = display_mini.bridge.MacBridge.display_bridge_auto_recovery_last_wake()
+    let user_activity_rc = display_mini.bridge.MacBridge.display_bridge_auto_recovery_last_user_activity()
     let cg_error = display_mini.bridge.MacBridge.display_bridge_auto_recovery_last_cg_error()
     refresh_displays(mut s)
     let target_online = false
@@ -359,13 +372,13 @@ fn poll_auto_recovery(mut s: AppState) needs { display_mini.bridge.MacBridge } {
     }
     let elapsed = display_mini.bridge.MacBridge.display_bridge_ui_time_ms() - step_start
     if target_online && target_active {
-        recovery_log("success attempt=${attempt}/${max} target=${target} bridge_rc=${rc} wake_rc=${wake_rc} cg_error=${cg_error} elapsed_ms=${elapsed}")
+        recovery_log("success attempt=${attempt}/${max} target=${target} bridge_rc=${rc} wake_rc=${wake_rc} user_activity_rc=${user_activity_rc} cg_error=${cg_error} elapsed_ms=${elapsed}")
         reset_auto_recovery(mut s)
         s.status = "Restored built-in display after external display disconnect."
         return
     }
     let label = auto_recovery_result_label(rc)
-    recovery_log("attempt ${attempt}/${max} failed result=${label} bridge_rc=${rc} wake_rc=${wake_rc} cg_error=${cg_error} online=${target_online} active=${target_active} elapsed_ms=${elapsed}")
+    recovery_log("attempt ${attempt}/${max} failed result=${label} bridge_rc=${rc} wake_rc=${wake_rc} user_activity_rc=${user_activity_rc} cg_error=${cg_error} online=${target_online} active=${target_active} elapsed_ms=${elapsed}")
     let after_ms = display_mini.bridge.MacBridge.display_bridge_ui_time_ms()
     if s.auto_recovery.exhausted {
         s.auto_recovery_watchdog_at_ms = after_ms + 10000i64
@@ -385,6 +398,7 @@ fn placeholder_builtin_uuid() -> str {
 fn load_display(index: i32, cfg: PersistedConfig) -> DisplayRow needs { display_mini.bridge.MacBridge } {
     let did = display_mini.bridge.MacBridge.display_bridge_display_id(index)
     let builtin = display_mini.bridge.MacBridge.display_bridge_is_builtin(index) == 1i32
+    let virtual_display = display_mini.bridge.MacBridge.display_bridge_is_virtual(index) == 1i32
     let online = display_mini.bridge.MacBridge.display_bridge_is_online(index) == 1i32
     let active = display_mini.bridge.MacBridge.display_bridge_is_active(index) == 1i32
     let mut_uuid = bridge_uuid(index)
@@ -454,6 +468,7 @@ fn load_display(index: i32, cfg: PersistedConfig) -> DisplayRow needs { display_
         name,
         system_name,
         builtin,
+        virtual_display,
         online,
         active,
         brightness: display_mini.bridge.MacBridge.display_bridge_brightness(index),
@@ -507,6 +522,7 @@ fn offline_row_from_owned(entry: display_mini.core.OwnedDisplay, cfg: PersistedC
         name,
         system_name,
         builtin: entry.builtin,
+        virtual_display: false,
         online: false,
         active: false,
         brightness: 0.0,
@@ -560,7 +576,11 @@ fn refresh_displays(mut s: AppState) needs { display_mini.bridge.MacBridge } {
     let _ = display_mini.bridge.MacBridge.display_bridge_refresh()
     let count = display_mini.bridge.MacBridge.display_bridge_display_count()
     let all_rows: Vec<DisplayRow> = []
-    for i in 0..count { all_rows.push(load_display(i, s.config)) }
+    for i in 0..count {
+        let row = load_display(i, s.config)
+        // A headless virtual fallback is not a controllable external screen.
+        if !row.virtual_display { all_rows.push(row) }
+    }
     let lid = display_mini.bridge.MacBridge.display_bridge_lid_closed()
     let lid_opt: Option<bool> = if lid == 1i32 { .Some(true) } else if lid == 0i32 { .Some(false) } else { .None }
     let rows: Vec<DisplayRow> = []
@@ -2128,9 +2148,10 @@ pub fn main() -> u8 {
                     let before_tick = tick_fingerprint(state)
                     update(mut state, Msg.Tick)
                     if !state.auto_recovery.active
-                        && (display_mini.bridge.MacBridge.display_bridge_online_display_count() == 0i32
-                            || display_mini.bridge.MacBridge.display_bridge_active_display_count() == 0i32)
-                        && display_mini.bridge.MacBridge.display_bridge_lid_closed() == 0i32 {
+                        && display_mini.bridge.MacBridge.display_bridge_lid_closed() == 0i32
+                        && !recovery_sleeping()
+                        && display_mini.bridge.MacBridge.display_bridge_active_external_count() == 0i32
+                        && display_mini.bridge.MacBridge.display_bridge_active_builtin_count() == 0i32 {
                         refresh_displays(mut state)
                         evaluate_auto_recovery(mut state, now, "watchdog")
                     }
