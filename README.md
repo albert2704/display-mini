@@ -1,6 +1,6 @@
 # Display Mini
 
-**v0.4.0 — Blood rewrite.** Display Mini is a compact macOS menu-bar utility for controlling
+**v0.4.1 — Blood rewrite.** Display Mini is a compact macOS menu-bar utility for controlling
 display brightness, volume, contrast, input, resolution, refresh rate and presets. This release
 is a clean-room [Blood](https://github.com/anomalyco/blood) **v0.0.25** rebuild of the original
 Swift app: pure Blood core logic, a thin native AppKit menu-bar shell (`NSStatusItem` +
@@ -15,7 +15,7 @@ power APIs.
 
 ## App details
 
-- Bundle: `Display Mini.app`, version `0.4.0`, bundle ID `dev.albert.DisplayMini`
+- Bundle: `Display Mini.app`, version `0.4.1`, bundle ID `dev.albert.DisplayMini`
 - Menu-bar agent: `LSUIElement = true` (no Dock icon, no app menu takeover)
 - Config: `~/Library/Application Support/DisplayMini/config.json`
 - Recovery log: `~/Library/Application Support/DisplayMini/recovery.log`
@@ -37,11 +37,12 @@ power APIs.
   IOKit power assertions; Carbon global hotkeys; software dimming overlay windows; bundled
   `m1ddc` runner for external DDC brightness/volume/contrast/input and probes; built-in panel
   wake helper mode (`--wake-built-in-panel`); display-reconfiguration observers (3) with
-  automatic recovery when the last external display unplugs; and the native AppKit popover UI.
+  automatic recovery when the last physical external display unplugs (ignoring macOS’s headless
+  virtual fallback display and pausing during display sleep); and the native AppKit popover UI.
 - `app.blood` — application state, JSON persistence, action dispatch from the AppKit shell,
   and a JSON snapshot that drives native popover re-rendering. Business logic, state machines
   and persistence stay in Blood; AppKit only presents controls and forwards actions.
-- `core_tests.blood` — 25 Blood tests: 19 unit tests, 3 `verify.property` properties, and
+- `core_tests.blood` — 27 Blood tests: 21 unit tests, 3 `verify.property` properties, and
   3 `verify.Model` exhaustive model checks (resolution Keep/Revert, ownership-tracked
   recovery, and unplug auto-recovery budget). Hardware calls are never used by tests.
 
@@ -50,7 +51,7 @@ power APIs.
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 blood --version       # 0.0.25
-blood test            # 25 tests
+blood test            # 27 tests
 blood check
 blood lint            # 0 findings
 blood build --release -o app
@@ -95,9 +96,12 @@ bridge.
 - Built-in panel wake using `IOMobileFramebuffer`; disconnected displays stay visible with
   their switch OFF and a “Disconnected — toggle on to reconnect” note; owned disconnects
   persist UUID, display ID, name and built-in flag in `config.json` across relaunch.
-- Automatic recovery: display change observers detect when the last external display unplugs
-  while the lid is open, then wake and re-enable the built-in Retina panel through
-  `IOMobileFramebuffer` plus SkyLight with a bounded, backed-off five-attempt budget.
+- Automatic recovery: CoreGraphics, AppKit, workspace sleep/wake and IOKit display-link
+  observers detect when the last physical external display unplugs while the lid is open and
+  the Mac is awake, then wake and re-enable the built-in Retina panel through
+  `IOMobileFramebuffer` plus SkyLight with a bounded, backed-off five-attempt budget. A
+  lifetime `NSProcessInfo` activity assertion and `NSAppSleepDisabled` prevent App Nap timer
+  throttling; display sleep pauses recovery instead of burning wake attempts.
 - Caveats: DDC input switching removes the link by nature and only confirms command delivery,
   not a post-switch readback.
 - Local QA hooks (environment-gated, off by default): `DM_QA_TAB`, `DM_QA_PANEL`,

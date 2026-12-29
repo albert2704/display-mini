@@ -47,6 +47,7 @@ typedef struct {
     int builtin;
     int online;
     int active;
+    int virtual_display;
     int native_brightness;
     double hardware_brightness;
     double brightness;
@@ -122,8 +123,17 @@ static volatile uint32_t g_last_reconfig_display = 0;
 static volatile uint64_t g_last_reconfig_flags = 0;
 static int g_reconfig_callback_registered = 0;
 static id g_screen_params_observer = nil;
+static NSMutableArray *g_workspace_observers = nil;
+static volatile int g_session_asleep = 0;
+static volatile int g_session_inactive = 0;
+static int g_io_observers_installed = 0;
+static IONotificationPortRef g_io_notify_port = NULL;
+static io_iterator_t g_io_notify_iters[8] = { 0 };
+static int g_io_notify_count = 0;
+static id g_activity_token = nil;
 static volatile int32_t g_last_auto_wake_rc = 0;
 static volatile int32_t g_last_auto_cg_error = 0;
+static volatile int32_t g_last_auto_user_activity_rc = 0;
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -195,6 +205,20 @@ static int find_display_by_uuid(const char *uuid) {
         if (strcmp(g_displays[i].uuid, uuid) == 0) return i;
     }
     return -1;
+}
+
+/// macOS creates a placeholder fallback display when no physical panel remains
+/// active: vendor "unkn" (0x756e6b6e), model "virt" (0x76697274), serial 0,
+/// or an all-zero placeholder entry. It must not count as an external monitor.
+static int display_is_virtual_id(uint32_t display_id) {
+    if (CGDisplayIsBuiltin(display_id) == 1) return 0;
+    uint32_t vendor = CGDisplayVendorNumber(display_id);
+    uint32_t model = CGDisplayModelNumber(display_id);
+    uint32_t serial = CGDisplaySerialNumber(display_id);
+    if (vendor == 0u && model == 0u && serial == 0u) return 1;
+    if (vendor == 0x756e6b6eu && model == 0x76697274u) return 1;
+    if (vendor == UINT32_MAX && model == UINT32_MAX && serial == UINT32_MAX) return 1;
+    return 0;
 }
 
 static void display_services_symbol(const char *name, void **out) {
@@ -549,6 +573,7 @@ static void refresh_displays(void) {
         d->builtin = builtin;
         d->online = online;
         d->active = active;
+        d->virtual_display = display_is_virtual_id(did);
         fill_name(d, g_display_count);
         d->software_fraction = 1.0;
         d->brightness = 1.0;
@@ -955,7 +980,7 @@ int32_t display_bridge_refresh(void) {
         refresh_displays();
         if (helper_path()) {
             for (int i = 0; i < g_display_count; i++) {
-                if (!g_displays[i].builtin && g_displays[i].online) {
+                if (!g_displays[i].builtin && !g_displays[i].virtual_display && g_displays[i].online) {
                     display_bridge_ddc_probe(i);
                 }
             }
@@ -1008,6 +1033,11 @@ int32_t display_bridge_is_online(int32_t i) {
 __attribute__((visibility("default")))
 int32_t display_bridge_is_active(int32_t i) {
     return (i >= 0 && i < g_display_count) ? g_displays[i].active : 0;
+}
+
+__attribute__((visibility("default")))
+int32_t display_bridge_is_virtual(int32_t i) {
+    return (i >= 0 && i < g_display_count) ? g_displays[i].virtual_display : 0;
 }
 
 __attribute__((visibility("default")))
@@ -1456,8 +1486,10 @@ static int set_enabled_for_display_ex(uint32_t did, int32_t enabled, int32_t *ou
     if (out_stage) *out_stage = 0;
     if (out_cg_error) *out_cg_error = 0;
     int ix = find_display_by_id(did);
-    if (ix < 0) return -1;
-    BridgeDisplay *d = &g_displays[ix];
+    // A disabled built-in panel disappears from SLSGetDisplayList while headless.
+    // Enabling it must still reach the SkyLight transaction by its stable ID.
+    if (ix < 0 && !enabled) return -1;
+    BridgeDisplay *d = ix >= 0 ? &g_displays[ix] : NULL;
     if (!enabled) {
         int active = 0;
         for (int k = 0; k < g_display_count; k++) if (g_displays[k].active) active++;
@@ -1476,7 +1508,7 @@ static int set_enabled_for_display_ex(uint32_t did, int32_t enabled, int32_t *ou
         if (out_cg_error) *out_cg_error = (int32_t)begin;
         return -4;
     }
-    CGError changed = set_enabled(config, d->display_id, enabled ? true : false);
+    CGError changed = set_enabled(config, did, enabled ? true : false);
     if (changed != kCGErrorSuccess) {
         CGCancelDisplayConfiguration(config);
         if (out_stage) *out_stage = 1;
@@ -1490,19 +1522,24 @@ static int set_enabled_for_display_ex(uint32_t did, int32_t enabled, int32_t *ou
         return (int32_t)complete != 0 ? (int32_t)complete : -6;
     }
     if (!enabled) {
-        if (owned_index(d->uuid) < 0 && g_owned_count < MAX_OWNED) {
-            int ix2 = g_owned_count++;
-            g_owned_ids[ix2] = d->display_id;
-            snprintf(g_owned_uuids[ix2], sizeof(g_owned_uuids[ix2]), "%s", d->uuid);
-            g_owned_registry[ix2] = d->wake_registry_id;
+        if (d) {
+            if (owned_index(d->uuid) < 0 && g_owned_count < MAX_OWNED) {
+                int ix2 = g_owned_count++;
+                g_owned_ids[ix2] = d->display_id;
+                snprintf(g_owned_uuids[ix2], sizeof(g_owned_uuids[ix2]), "%s", d->uuid);
+                g_owned_registry[ix2] = d->wake_registry_id;
+            }
+            d->active = 0;
+            d->online = 0;
         }
-        d->active = 0;
-        d->online = 0;
     } else {
-        int ix2 = owned_index(d->uuid);
-        if (ix2 >= 0) remove_owned_at(ix2);
-        d->active = 1;
-        d->online = 1;
+        for (int k = g_owned_count - 1; k >= 0; k--) {
+            if (g_owned_ids[k] == did || (d && strcmp(g_owned_uuids[k], d->uuid) == 0)) remove_owned_at(k);
+        }
+        if (d) {
+            d->active = 1;
+            d->online = 1;
+        }
     }
     return 0;
 }
@@ -1607,15 +1644,48 @@ int32_t display_bridge_lid_closed(void) {
 __attribute__((visibility("default")))
 int32_t display_bridge_active_external_count(void) {
     int n = 0;
-    CGDirectDisplayID ids[MAX_DISPLAYS];
-    uint32_t count = 0, active = 0;
+    uint32_t active = 0;
     CGDirectDisplayID active_ids[MAX_DISPLAYS];
-    if (CGGetOnlineDisplayList(MAX_DISPLAYS, ids, &count) != kCGErrorSuccess) return 0;
     if (CGGetActiveDisplayList(MAX_DISPLAYS, active_ids, &active) != kCGErrorSuccess) return 0;
     for (uint32_t i = 0; i < active && i < MAX_DISPLAYS; i++) {
-        if (CGDisplayIsBuiltin(active_ids[i]) != 1) n++;
+        if (CGDisplayIsBuiltin(active_ids[i]) != 1 && !display_is_virtual_id(active_ids[i])) n++;
     }
     return n;
+}
+
+__attribute__((visibility("default")))
+int32_t display_bridge_active_builtin_count(void) {
+    int n = 0;
+    uint32_t active = 0;
+    CGDirectDisplayID active_ids[MAX_DISPLAYS];
+    if (CGGetActiveDisplayList(MAX_DISPLAYS, active_ids, &active) != kCGErrorSuccess) return 0;
+    for (uint32_t i = 0; i < active && i < MAX_DISPLAYS; i++) {
+        if (CGDisplayIsBuiltin(active_ids[i]) == 1) n++;
+    }
+    return n;
+}
+
+static int any_display_asleep(void) {
+    CGDirectDisplayID ids[MAX_DISPLAYS];
+    uint32_t count = 0;
+    private_display_list(ids, &count);
+    for (uint32_t i = 0; i < count && i < MAX_DISPLAYS; i++) {
+        if (CGDisplayIsAsleep(ids[i]) == 1) return 1;
+    }
+    CGDirectDisplayID online[MAX_DISPLAYS];
+    uint32_t online_count = 0;
+    if (CGGetOnlineDisplayList(MAX_DISPLAYS, online, &online_count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < online_count && i < MAX_DISPLAYS; i++) {
+            if (CGDisplayIsAsleep(online[i]) == 1) return 1;
+        }
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t display_bridge_recovery_sleeping(void) {
+    if (g_session_asleep || g_session_inactive) return 1;
+    return any_display_asleep() ? 1 : 0;
 }
 
 static uint64_t internal_framebuffer_entry_id(void) {
@@ -1707,17 +1777,27 @@ int32_t display_bridge_auto_recovery_last_wake(void) { return g_last_auto_wake_r
 __attribute__((visibility("default")))
 int32_t display_bridge_auto_recovery_last_cg_error(void) { return g_last_auto_cg_error; }
 
-/// One automatic recovery attempt: clamp-checked wake helper first, then a
-/// single SkyLight enable transaction. Returns 0 on accepted transaction,
-/// the raw CGError (for example 1014) on rejection, or a negative code.
+__attribute__((visibility("default")))
+int32_t display_bridge_auto_recovery_last_user_activity(void) { return g_last_auto_user_activity_rc; }
+
+/// One automatic recovery attempt: declare user activity, wake the captured
+/// internal panel, then run one SkyLight enable transaction. Returns 0 on
+/// accepted transaction, the raw CGError (for example 1014) on rejection, or
+/// a negative code. Display sleep must wake normally and is never overridden.
 __attribute__((visibility("default")))
 int32_t display_bridge_auto_recovery_step(int32_t did, int32_t builtin) {
     g_last_auto_wake_rc = 0;
     g_last_auto_cg_error = 0;
+    g_last_auto_user_activity_rc = 0;
     if (did <= 0) return -1;
     if (display_bridge_lid_closed() != 0) return -3;
+    if (display_bridge_recovery_sleeping() != 0) return -4;
     int32_t wake_rc = 0;
     if (builtin) {
+        IOPMAssertionID user_activity_id = 0;
+        IOReturn user_activity = IOPMAssertionDeclareUserActivity(
+            CFSTR("Display Mini: restore built-in display"), kIOPMUserActiveLocal, &user_activity_id);
+        g_last_auto_user_activity_rc = (int32_t)user_activity;
         wake_rc = wake_builtin_by_display_id((uint32_t)did);
         g_last_auto_wake_rc = wake_rc;
         if (wake_rc == -3) return -3;
@@ -2524,6 +2604,58 @@ static void dm_display_reconfiguration_callback(CGDirectDisplayID display, CGDis
     dm_note_display_change("cg-reconfiguration", (uint32_t)display, (uint64_t)flags);
 }
 
+static void dm_io_link_changed(void *refcon, io_iterator_t iterator) {
+    (void)refcon;
+    io_service_t service;
+    while ((service = IOIteratorNext(iterator)) != 0) {
+        IOObjectRelease(service);
+    }
+    dm_note_display_change("io-display-link", 0u, 0u);
+}
+
+static void dm_install_io_link_observers(void) {
+    if (g_io_observers_installed) return;
+    g_io_notify_port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!g_io_notify_port) return;
+    CFRunLoopSourceRef source = IONotificationPortGetRunLoopSource(g_io_notify_port);
+    if (source) CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopDefaultMode);
+    const char *classes[2] = { "AppleDCPDPTXRemotePortUFP", "AppleATCDPAltModePort" };
+    const char *types[2] = { kIOFirstMatchNotification, kIOTerminatedNotification };
+    for (int c = 0; c < 2; c++) {
+        for (int t = 0; t < 2; t++) {
+            if (g_io_notify_count >= 8) break;
+            io_iterator_t iterator = 0;
+            kern_return_t kr = IOServiceAddMatchingNotification(
+                g_io_notify_port, types[t], IOServiceMatching(classes[c]), dm_io_link_changed, NULL, &iterator);
+            if (kr == KERN_SUCCESS && iterator) {
+                io_service_t service;
+                while ((service = IOIteratorNext(iterator)) != 0) IOObjectRelease(service);
+                g_io_notify_iters[g_io_notify_count++] = iterator;
+            }
+        }
+    }
+    g_io_observers_installed = 1;
+}
+
+static void dm_install_workspace_wake_observers(void) {
+    if (g_workspace_observers) return;
+    g_workspace_observers = [NSMutableArray array];
+    NSNotificationCenter *center = [[NSWorkspace sharedWorkspace] notificationCenter];
+    void (^add)(NSString *, void (^)(void)) = ^(NSString *name, void (^handler)(void)) {
+        id token = [center addObserverForName:name object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            (void)note;
+            handler();
+        }];
+        if (token) [g_workspace_observers addObject:token];
+    };
+    add(NSWorkspaceWillSleepNotification, ^{ g_session_asleep = 1; dm_note_display_change("will-sleep", 0u, 0u); });
+    add(NSWorkspaceDidWakeNotification, ^{ g_session_asleep = 0; dm_note_display_change("did-wake", 0u, 0u); });
+    add(NSWorkspaceScreensDidSleepNotification, ^{ dm_note_display_change("screens-sleep", 0u, 0u); });
+    add(NSWorkspaceScreensDidWakeNotification, ^{ dm_note_display_change("screens-wake", 0u, 0u); });
+    add(NSWorkspaceSessionDidResignActiveNotification, ^{ g_session_inactive = 1; dm_note_display_change("session-inactive", 0u, 0u); });
+    add(NSWorkspaceSessionDidBecomeActiveNotification, ^{ g_session_inactive = 0; dm_note_display_change("session-active", 0u, 0u); });
+}
+
 static void dm_install_display_change_observers(void) {
     if (!g_reconfig_callback_registered) {
         CGError rc = CGDisplayRegisterReconfigurationCallback(dm_display_reconfiguration_callback, NULL);
@@ -2539,6 +2671,8 @@ static void dm_install_display_change_observers(void) {
                         dm_note_display_change("screen-parameters", 0u, 0u);
                     }];
     }
+    dm_install_workspace_wake_observers();
+    dm_install_io_link_observers();
 }
 
 static void dm_remove_display_change_observers(void) {
@@ -2550,11 +2684,28 @@ static void dm_remove_display_change_observers(void) {
         [[NSNotificationCenter defaultCenter] removeObserver:g_screen_params_observer];
         g_screen_params_observer = nil;
     }
+    if (g_workspace_observers) {
+        NSNotificationCenter *center = [[NSWorkspace sharedWorkspace] notificationCenter];
+        for (id token in g_workspace_observers) [center removeObserver:token];
+        [g_workspace_observers removeAllObjects];
+        g_workspace_observers = nil;
+    }
+    for (int i = 0; i < g_io_notify_count; i++) {
+        if (g_io_notify_iters[i]) IOObjectRelease(g_io_notify_iters[i]);
+        g_io_notify_iters[i] = 0;
+    }
+    g_io_notify_count = 0;
+    if (g_io_notify_port) {
+        IONotificationPortDestroy(g_io_notify_port);
+        g_io_notify_port = NULL;
+    }
+    g_io_observers_installed = 0;
 }
 
 __attribute__((visibility("default")))
 int32_t display_bridge_display_observer_mask(void) {
-    return (g_reconfig_callback_registered ? 1 : 0) | (g_screen_params_observer ? 2 : 0);
+    return (g_reconfig_callback_registered ? 1 : 0) | (g_screen_params_observer ? 2 : 0)
+        | (g_workspace_observers ? 4 : 0) | (g_io_observers_installed ? 8 : 0);
 }
 
 __attribute__((visibility("default")))
@@ -2593,6 +2744,11 @@ int32_t display_bridge_ui_init(void) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (g_ui_ready) return 1;
         dm_install_display_change_observers();
+        if (!g_activity_token) {
+            g_activity_token = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                  reason:@"Display Mini display monitoring and built-in recovery"];
+        }
         g_controller = [[DBPopoverController alloc] init];
         g_controller.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
         NSStatusBarButton *button = g_controller.statusItem.button;
@@ -4140,4 +4296,8 @@ void display_bridge_shutdown(void) {
     display_bridge_shortcut_reset();
     display_bridge_keep_awake_stop();
     hide_all_overlays();
+    if (g_activity_token) {
+        [[NSProcessInfo processInfo] endActivity:g_activity_token];
+        g_activity_token = nil;
+    }
 }

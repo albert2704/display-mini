@@ -292,6 +292,9 @@ pub struct DisplayConnectionState {
     pub built_in: bool
     pub online: bool
     pub active: bool
+    /// macOS can create a non-physical fallback display while no real panel is
+    /// active. It must never mask a lost physical external display.
+    pub virtual_display: bool
 }
 
 /// Built-in recovery only runs for app-owned panels, with the lid confirmed open and awake.
@@ -306,7 +309,7 @@ pub fn builtin_recovery_candidates(
     let out: Vec<u32> = []
     if owned.is_empty() || sleeping || connection_busy { return out }
     if lid_closed != .Some(false) { return out }
-    let external_ok = displays.filter { d => !d.built_in && d.online && d.active }.len() > 0u64
+    let external_ok = displays.filter { d => !d.built_in && !d.virtual_display && d.online && d.active }.len() > 0u64
     let replacement_lost = physical_external_lost || !external_ok
     if !replacement_lost { return out }
     for d in displays {
@@ -317,9 +320,10 @@ pub fn builtin_recovery_candidates(
     out
 }
 
-/// Automatic recovery after the last external display is unplugged. Trigger
-/// only when no external display remains online/active, the lid is confirmed
-/// open, and an offline built-in panel exists (owned or discovered).
+/// Automatic recovery after the last physical external display is unplugged.
+/// Trigger when no real external display remains online/active, the lid is
+/// confirmed open and awake, and an offline built-in panel exists. A macOS
+/// virtual fallback display is not a replacement screen.
 pub fn unplug_recovery_candidates(
     displays: Vec<DisplayConnectionState>,
     lid_closed: Option<bool>,
@@ -330,7 +334,7 @@ pub fn unplug_recovery_candidates(
     if sleeping || connection_busy || lid_closed != .Some(false) { return out }
     let external_online = false
     for d in displays {
-        if !d.built_in && d.online && d.active { external_online = true }
+        if !d.built_in && !d.virtual_display && d.online && d.active { external_online = true }
     }
     if external_online { return out }
     for d in displays {

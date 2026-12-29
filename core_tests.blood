@@ -72,14 +72,14 @@ test "display identity resolves only unambiguous hardware" {
 
 test "built-in recovery respects ownership, lid, sleep and replacement loss" {
     let owned: Vec<u32> = [7u32]
-    let missing: Vec<display_mini.core.DisplayConnectionState> = [display_mini.core.DisplayConnectionState { uuid: 7u32, built_in: true, online: false, active: false }]
+    let missing: Vec<display_mini.core.DisplayConnectionState> = [display_mini.core.DisplayConnectionState { uuid: 7u32, built_in: true, online: false, active: false, virtual_display: false }]
     let c0 = display_mini.core.builtin_recovery_candidates(missing, owned, .Some(false), false, false, false)
     assert c0.len() == 1u64 && c0[0] == 7u32
     assert display_mini.core.builtin_recovery_candidates(missing, owned, .Some(true), false, false, false).len() == 0u64
     assert display_mini.core.builtin_recovery_candidates(missing, owned, .None, false, false, false).len() == 0u64
     assert display_mini.core.builtin_recovery_candidates(missing, owned, .Some(false), true, false, false).len() == 0u64
     assert display_mini.core.builtin_recovery_candidates(missing, owned, .Some(false), false, true, false).len() == 0u64
-    let ext_ok: Vec<display_mini.core.DisplayConnectionState> = [display_mini.core.DisplayConnectionState { uuid: 9u32, built_in: false, online: true, active: true }, missing[0]]
+    let ext_ok: Vec<display_mini.core.DisplayConnectionState> = [display_mini.core.DisplayConnectionState { uuid: 9u32, built_in: false, online: true, active: true, virtual_display: false }, missing[0]]
     assert display_mini.core.builtin_recovery_candidates(ext_ok, owned, .Some(false), false, false, false).len() == 0u64
     let c1 = display_mini.core.builtin_recovery_candidates(ext_ok, owned, .Some(false), false, false, true)
     assert c1.len() == 1u64 && c1[0] == 7u32
@@ -99,11 +99,11 @@ test "panel wake budget allows two spaced attempts and failed requests still cou
 }
 
 test "unplug auto-recovery triggers only with lid open and zero external displays" {
-    let builtin_off = display_mini.core.DisplayConnectionState { uuid: 1u32, built_in: true, online: false, active: false }
-    let builtin_on = display_mini.core.DisplayConnectionState { uuid: 1u32, built_in: true, online: true, active: true }
-    let external_on = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: true, active: true }
-    let external_off = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: false, active: false }
-    let external_inactive = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: true, active: false }
+    let builtin_off = display_mini.core.DisplayConnectionState { uuid: 1u32, built_in: true, online: false, active: false, virtual_display: false }
+    let builtin_on = display_mini.core.DisplayConnectionState { uuid: 1u32, built_in: true, online: true, active: true, virtual_display: false }
+    let external_on = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: true, active: true, virtual_display: false }
+    let external_off = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: false, active: false, virtual_display: false }
+    let external_inactive = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: true, active: false, virtual_display: false }
     let only_builtin: Vec<display_mini.core.DisplayConnectionState> = [builtin_off]
     let c0 = display_mini.core.unplug_recovery_candidates(only_builtin, .Some(false), false, false)
     assert c0.len() == 1u64 && c0[0] == 1u32
@@ -119,6 +119,42 @@ test "unplug auto-recovery triggers only with lid open and zero external display
     assert display_mini.core.unplug_recovery_candidates(inactive_external, .Some(false), false, false).len() == 1u64
     let no_candidates: Vec<display_mini.core.DisplayConnectionState> = [builtin_on, external_off]
     assert display_mini.core.unplug_recovery_candidates(no_candidates, .Some(false), false, false).len() == 0u64
+}
+
+test "hub pull ignores macOS virtual fallback and recovers zero active displays" {
+    let builtin_off = display_mini.core.DisplayConnectionState { uuid: 1u32, built_in: true, online: false, active: false, virtual_display: false }
+    let virtual_on = display_mini.core.DisplayConnectionState { uuid: 10u32, built_in: false, online: true, active: true, virtual_display: true }
+    let real_external_on = display_mini.core.DisplayConnectionState { uuid: 3u32, built_in: false, online: true, active: true, virtual_display: false }
+    let virtual_fallback: Vec<display_mini.core.DisplayConnectionState> = [builtin_off, virtual_on]
+    let c0 = display_mini.core.unplug_recovery_candidates(virtual_fallback, .Some(false), false, false)
+    assert c0.len() == 1u64 && c0[0] == 1u32
+    assert display_mini.core.unplug_recovery_candidates(virtual_fallback, .Some(false), true, false).len() == 0u64
+    let real_pair: Vec<display_mini.core.DisplayConnectionState> = [builtin_off, real_external_on, virtual_on]
+    assert display_mini.core.unplug_recovery_candidates(real_pair, .Some(false), false, false).len() == 0u64
+    let zero_active: Vec<display_mini.core.DisplayConnectionState> = [builtin_off]
+    let c1 = display_mini.core.unplug_recovery_candidates(zero_active, .Some(false), false, false)
+    assert c1.len() == 1u64 && c1[0] == 1u32
+    let uuid = "37D8832A-2D66-02CA-B9F7-8F30A301B230"
+    let owned = display_mini.core.OwnedDisplay { uuid: uuid.clone(), display_id: 1i32, name: "Built-in Retina Display", builtin: true }
+    assert display_mini.core.owned_display_matches(owned, uuid, 99i32)
+    assert display_mini.core.owned_display_matches(owned, "", 1i32)
+    assert !display_mini.core.owned_display_matches(owned, "not-the-panel", 9i32)
+}
+
+test "hub pull retry schedule spans the multi-callback reconfiguration window" {
+    let b0 = display_mini.core.auto_recovery_step(display_mini.core.new_auto_recovery_budget(), display_mini.core.AutoRecoveryEvent.Start) ?? display_mini.core.new_auto_recovery_budget()
+    let a1 = display_mini.core.auto_recovery_record_attempt(b0) ?? b0
+    let d1 = display_mini.core.auto_recovery_delay_ms(a1) ?? 0u64
+    let a2 = display_mini.core.auto_recovery_record_attempt(a1) ?? a1
+    let d2 = display_mini.core.auto_recovery_delay_ms(a2) ?? 0u64
+    let a3 = display_mini.core.auto_recovery_record_attempt(a2) ?? a2
+    let d3 = display_mini.core.auto_recovery_delay_ms(a3) ?? 0u64
+    let a4 = display_mini.core.auto_recovery_record_attempt(a3) ?? a3
+    let d4 = display_mini.core.auto_recovery_delay_ms(a4) ?? 0u64
+    let a5 = display_mini.core.auto_recovery_record_attempt(a4) ?? a4
+    let total = d1 + d2 + d3 + d4
+    assert total >= 3000u64 && total <= 5000u64
+    assert a5.exhausted && display_mini.core.auto_recovery_record_attempt(a5).is_none()
 }
 
 test "unplug auto-recovery retry budget backs off and caps at five attempts" {
